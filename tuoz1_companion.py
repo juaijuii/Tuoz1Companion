@@ -51,7 +51,7 @@ import urllib.request
 from pathlib import Path
 
 APP_NAME = "Tuoz1 Companion"
-VERSION = "1.13.1"
+VERSION = "1.13.2"
 PROTOCOL_VERSION = 1
 SERVER_URL = "http://api.tuoz1bot.com:5016"   # 机器人地址写死；--server 只能临时覆盖，不会写进配置
 
@@ -2541,7 +2541,7 @@ def run_blacklist_import(path: Path, companion: "Companion", bot: "BotAPI") -> i
         if b.get("guild_id") and b.get("guild_name"):
             guilds.setdefault(str(b["guild_id"]), b["guild_name"])
     if not guilds:
-        logger.error("你在机器人上还没绑定任何服务器，先在 Discord 里 /bind。")
+        logger.error("你在机器人上还没绑定任何服务器，先在 Discord 里输入 /绑定。")
         return 2
     ids = list(guilds)
     print()
@@ -6868,7 +6868,7 @@ def main() -> int:
     setup_console_utf8()
     parser = argparse.ArgumentParser(description=f"{APP_NAME} — Tuoz1 Bot 客户端插件")
     parser.add_argument("--server", help=f"调试用：临时覆盖机器人地址（默认 {SERVER_URL}），不写入配置文件")
-    parser.add_argument("--token", help="/companion_token 获取的令牌")
+    parser.add_argument("--token", help="/插件令牌 获取的令牌")
     parser.add_argument("--interval", type=int, default=60, help="平时检查新战绩的间隔（秒），默认 60")
     parser.add_argument("--send-latest", action="store_true", help="启动后立刻把最近一场比赛上报一次（用于测试）")
     parser.add_argument("--dump-dir", help="把上报的数据另存到此目录（调试用）")
@@ -6927,7 +6927,7 @@ def main() -> int:
         config["server"] = SERVER_URL
 
     if not config.get("token"):
-        config["token"] = prompt("请输入 /companion_token 获取的令牌: ")
+        config["token"] = prompt("请粘贴令牌（在 Discord 输入 /插件令牌 获取）: ")
     if not config.get("token"):
         logger.error("缺少令牌。")
         return 2
@@ -6949,7 +6949,7 @@ def main() -> int:
             logger.warning("机器人暂时没响应（可能正在重启），30 秒后再试…")   # 以前直接退出，机器人重启那一分钟启动的插件就没了
             time.sleep(30)
             continue
-        new_token = prompt("请粘贴新的令牌（在 Discord 输入 /companion_token 查看；直接回车退出）: ")
+        new_token = prompt("请粘贴新的令牌（在 Discord 输入 /插件令牌 查看；直接回车退出）: ")
         if not new_token:
             return 1
         config["token"] = new_token
