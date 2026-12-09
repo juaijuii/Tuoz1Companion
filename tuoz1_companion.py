@@ -20,6 +20,7 @@ tuoz1_companion.py — Tuoz1 Bot 客户端插件（Tuoz1 Companion）
 点「完整日志」再显示。窗口里有「英雄联盟，启动！」按钮、「简中汉化」和「自动接受对局」开关：
 汉化 = 把 Riot 的 league_of_legends.live.product_settings.yaml 里的 locale 改成 zh_CN
 （简体中文的文字和语音），插件开着的时候 Riot 客户端改回去就再改过来。--no-gui 只用命令行。
+云顶之弈现在是单独装的客户端，语言记在 teamfighttactics.live.product_settings.yaml 里，汉化把这份也一起改（v1.14.0）。
 
 海克斯助手（v1.8.0）：海克斯大乱斗里三选一出来时，插件自动截下三张卡的标题发给机器人认，
 机器人回每张卡对你这个英雄的梯队和排名，插件把它标在卡片上方，推荐的那张描边变亮，选完自动消失。
@@ -51,7 +52,7 @@ import urllib.request
 from pathlib import Path
 
 APP_NAME = "Tuoz1 Companion"
-VERSION = "1.13.2"
+VERSION = "1.14.0"
 PROTOCOL_VERSION = 1
 SERVER_URL = "http://api.tuoz1bot.com:5016"   # 机器人地址写死；--server 只能临时覆盖，不会写进配置
 
@@ -2626,6 +2627,14 @@ def lol_settings_path() -> Path:
             / "league_of_legends.live.product_settings.yaml")
 
 
+def tft_settings_path() -> Path:
+    """云顶之弈的语言设置。云顶现在是单独装的一个客户端（Riot Games\\Teamfight Tactics），
+    语言记在它自己这份文件里，和英雄联盟那份互不相干：只改英雄联盟的，云顶还是原来的语言"""
+    base = os.environ.get("PROGRAMDATA") or r"C:\ProgramData"
+    return (Path(base) / "Riot Games" / "Metadata" / "teamfighttactics.live"
+            / "teamfighttactics.live.product_settings.yaml")
+
+
 def read_game_locale(path: Path | None = None) -> str | None:
     """现在游戏用的语言（zh_CN / en_AU …）；没装游戏或读不出来是 None"""
     try:
@@ -2829,8 +2838,14 @@ class LocaleKeeper:
         self._pin_broken = False
         self._flips: list = []          # 监视方式：最近几次把语言改回来的时间
         self._quiet_until = 0.0
+        self._tft_reported = False      # 云顶之弈那份设置：同样的三个记号，各记各的
+        self._tft_pinned = False
+        self._tft_pin_broken = False
+        self._tft_changed = False
+        self._tft_error = ""
         self._lock = threading.Lock()
-        threading.Thread(target=self._loop, daemon=True, name="locale").start()
+        threading.Thread(target=self._loop, args=(lol_settings_path,), daemon=True, name="locale").start()
+        threading.Thread(target=self._loop, args=(tft_settings_path,), daemon=True, name="locale-tft").start()
 
     @property
     def enabled(self) -> bool:
@@ -2855,7 +2870,27 @@ class LocaleKeeper:
                 except Exception as e:
                     self.last_error = f"恢复语言失败：{e}"
                     logger.warning(self.last_error)
+                self._restore_tft()
             save_config(self.config)
+
+    def _restore_tft(self) -> None:
+        """关掉汉化：云顶之弈那份也还原。语言是我们改的才改回去，名单里的 zh_CN 是我们加的才拿掉；
+        这两样都不是我们动的（它本来就是简体中文），就只把只读去掉"""
+        path = tft_settings_path()
+        back = self.config.pop("tft_locale_before", None)
+        ours = ZH_LOCALE if self.config.pop("tft_locale_listed", None) else ""
+        self._tft_pinned = self._tft_pin_broken = self._tft_changed = False     # 再勾上时从头说起
+        cur = read_game_locale(path)
+        if cur is None:
+            return
+        target = back or (default_game_locale(path) if ours else cur)
+        try:
+            did = write_game_locale(target, path, unlist=ours)
+            if "locale" in did:
+                logger.info(f"已关闭简中汉化，云顶之弈的语言恢复成 {target}")
+            self._tft_error = ""
+        except Exception as e:
+            logger.warning(f"恢复云顶之弈的语言失败：{e}")
 
     @property
     def watching(self) -> bool:
@@ -2867,7 +2902,60 @@ class LocaleKeeper:
             with self._lock:
                 self._apply()
 
+    def _note_flip(self) -> None:
+        """监视方式：记一次「语言被改回去、我们又改回来」。英雄联盟和云顶之弈的算在一起"""
+        now = time.time()
+        self._flips = [t for t in self._flips if now - t < 60] + [now]
+        if len(self._flips) > LOCALE_FLIP_LIMIT:
+            self._flips, self._quiet_until = [], now + 60
+            logger.warning(f"简中汉化（监视）：一分钟里语言被改回去 {LOCALE_FLIP_LIMIT} 次以上，像是在和 Riot 客户端来回抢，先歇一分钟")
+
+    def _apply_tft(self) -> None:
+        """云顶之弈那份语言设置也保持 zh_CN，做法和英雄联盟那份一样（固定或监视）。没装云顶就什么都不做。
+        汉化早就开着、云顶是后来才装上的也要管，所以原来的语言在第一次改的时候记，不是在勾选的时候记"""
+        path = tft_settings_path()
+        try:
+            if not path.is_file():
+                return
+            before = locale_file_state(path)
+            cur = before["locale"]
+            if cur is None:
+                return
+            watch = self.watching
+            if not self._tft_reported:
+                self._tft_reported = True
+                yes_no = {True: "是", False: "否", None: "读不出来"}
+                logger.info(f"简中汉化（云顶之弈）：游戏语言={cur}，"
+                            f"设置文件只读={yes_no[before['readonly']]}，认可的语言名单里有简体中文={yes_no[before['listed']]}")
+            if cur != ZH_LOCALE and not self.config.get("tft_locale_before"):
+                self.config["tft_locale_before"] = cur       # 关掉汉化时还原成它
+                save_config(self.config)
+            did = write_game_locale(ZH_LOCALE, path, pin=not watch)
+            if "listed" in did and not self.config.get("tft_locale_listed"):
+                self.config["tft_locale_listed"] = True
+                save_config(self.config)
+            if "locale" in did and not self._tft_changed:
+                self._tft_changed = True    # 只说第一次；之后被改回去再改回来，不一遍遍说
+                logger.info(f"云顶之弈的语言 {cur} → {ZH_LOCALE}（简体中文）。云顶或 Riot 客户端开着的话，都关掉重开一次后生效；"
+                            "第一次 Riot 客户端会给云顶下载简体中文的语言包")
+            if watch:
+                if "locale" in did:
+                    self._note_flip()
+            else:
+                if self._tft_pinned and not self._tft_pin_broken and did & {"locale", "readonly"}:
+                    self._tft_pin_broken = True
+                    logger.warning(f"简中汉化（云顶之弈）：语言设置文件已经设成只读，还是被 Riot 客户端改掉了（语言变成了 {cur}）。"
+                                   "插件已经马上改回来了，以后每次被改都会马上改回来")
+                self._tft_pinned = True
+            self._tft_error = ""
+        except Exception as e:
+            msg = f"改云顶之弈的语言失败：{e}"
+            if msg != self._tft_error:
+                logger.warning(msg)
+            self._tft_error = msg
+
     def _apply(self) -> None:
+        self._apply_tft()               # 云顶之弈是另一份设置，英雄联盟那份没找到也照样管
         try:
             before = locale_file_state()
             cur = before["locale"]
@@ -2893,11 +2981,7 @@ class LocaleKeeper:
                     logger.info("简中汉化（监视）：语言设置文件不再设成只读，Riot 客户端可以正常保存它自己的设置；"
                                 "语言被改回去的时候插件会马上改回来")
                 if "locale" in did:
-                    now = time.time()
-                    self._flips = [t for t in self._flips if now - t < 60] + [now]
-                    if len(self._flips) > LOCALE_FLIP_LIMIT:
-                        self._flips, self._quiet_until = [], now + 60
-                        logger.warning(f"简中汉化（监视）：一分钟里语言被改回去 {LOCALE_FLIP_LIMIT} 次以上，像是在和 Riot 客户端来回抢，先歇一分钟")
+                    self._note_flip()
             else:
                 # 已经固定住了还被改：这台电脑上只读拦不住 Riot 客户端（它每次启动都把这个文件整个还原）。只说一次。
                 # 这种电脑上靠的是下面 _loop 里的「文件一变马上改回来」：赶在 Riot 客户端开始换语言包之前
@@ -2916,7 +3000,8 @@ class LocaleKeeper:
                 logger.warning(msg)
             self.last_error = msg
 
-    def _loop(self) -> None:
+    def _loop(self, settings_path=lol_settings_path) -> None:
+        """英雄联盟、云顶之弈的设置文件各在各的文件夹里，一个文件夹一个线程盯着；哪边有变动，两份都看一眼"""
         watch = None                    # 盯着设置文件所在的文件夹：有变动马上看，不用干等 3 秒
         while True:
             try:
@@ -2924,8 +3009,8 @@ class LocaleKeeper:
                 # 客户端关掉了：下次打开读的就是新语言，「要重开」的提示可以撤了
                 if self.changed_while_client_open and not league_client_running():
                     self.changed_while_client_open = False
-                if watch is None and self.enabled and lol_settings_path().parent.is_dir():
-                    watch = FolderWatch(lol_settings_path().parent)
+                if watch is None and self.enabled and settings_path().parent.is_dir():
+                    watch = FolderWatch(settings_path().parent)
             except Exception:
                 pass
             if watch is not None and self.enabled:
