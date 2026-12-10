@@ -52,7 +52,7 @@ import urllib.request
 from pathlib import Path
 
 APP_NAME = "Tuoz1 Companion"
-VERSION = "1.15.0"
+VERSION = "1.16.0"
 PROTOCOL_VERSION = 1
 SERVER_URL = "http://api.tuoz1bot.com:5016"   # 机器人地址写死；--server 只能临时覆盖，不会写进配置
 
@@ -6405,19 +6405,21 @@ class AramPanel:
         self.root.after(wait, self._watch_key)
 
 
-# 主窗口：奶油底、棕色描边的「警帽猫」主题。形状（圆角框、键帽、开关、吉祥物、卡通字）是 assets/ui/ 里的图片，
-# 由 tools/make_ui_sprites.py 生成；会变的字（状态、提示、日志）还是 Tk 自己画。悬浮层仍然用上面那套海克斯金色
-UI = {"bg": "#FFF3EA", "ink": "#5B3529", "muted": "#7F5B4F", "line": "#F4E6DB", "bad": "#C2412D", "dim": "#A8958A", "hi": "#B4530A"}
-UI_SCALES = (1.0, 1.25, 1.5, 1.75, 2.0)     # assets/ui/ 里备了这几种屏幕缩放的图
-UI_W = 400                                  # 下面这些数都是 96 DPI 下的像素
-UI_CARD_Y, UI_ROW1, UI_ROW, UI_OPT = 172, 58, 52, 40      # 设置框的上沿、第一行高、其余每行高、细项每行高
-UI_BTN_H, UI_LOG_H, UI_FOOT_H = 81, 135, 36               # 启动按钮那块（含上面冒出来的键帽）、值班记录、最下面一行小字
-UI_SAY = {"launch": "say_idle", "busy": "say_busy", "show": "say_lobby", "ingame": "say_game"}
-UI_BTN_TEXT = {"launch": "t_launch", "busy": "t_busy", "show": "t_show", "ingame": "t_game"}
+# 主窗口有两套皮肤，点窗口里的「换皮肤」来回切，选了哪套记在配置文件的 skin 里（没有这一项就是警帽猫）：
+#   cat      警帽猫：奶油底、棕色描边，左上角是吉祥物和气泡（CompanionWindow，v1.15.0 起的样子）
+#   classic  经典：深蓝底、金色字、勾选框（ClassicWindow，v1.14.0 及以前的样子，嫌警帽猫花哨的可以换回它）
+# 两套共用同一个窗口：换的时候只把窗口里面拆掉重画，窗口本身和海克斯助手的悬浮层都不动，对局中换也不影响标注
+SKIN_NAMES = {"cat": "警帽猫", "classic": "经典"}
 
 
-class CompanionWindow:
-    def __init__(self, companion, keeper: LocaleKeeper, worker: threading.Thread, log_q):
+class _MainWindow:
+    """两套皮肤共用的部分：窗口本身、图标、悬浮层、定时器、换皮肤，还有和长相无关的几个动作。
+    每套皮肤自己要有：_setup（画界面）、_add_logs、_tick_logs、_tick_state、_egg_say、_refresh_egg、_notice"""
+    SKIN = ""
+
+    def __init__(self, companion, keeper: LocaleKeeper, worker: threading.Thread, log_q, old=None, note=""):
+        """old：换皮肤时是换之前的那一套（接着用它的窗口、悬浮层和已经显示的日志）；头一次打开是 None。
+        note：换完以后先说的一句话"""
         import tkinter as tk
         from tkinter import messagebox
         self.tk, self.messagebox = tk, messagebox
@@ -6426,86 +6428,102 @@ class CompanionWindow:
         self.aram = getattr(companion, "aram", None)
         self.launch_until = 0.0
         self.btn_mode = "launch"          # launch：没开客户端 / show：大厅开着，点了切过去 / ingame：对局中，点了没反应
-        self.hint_override = ("", 0.0)    # 吉祥物气泡里临时要说的一句话：(说什么, 说到什么时候)
+        self.hint_override = ("", 0.0)    # 临时要说的一句话：(说什么, 说到什么时候)。警帽猫是气泡说，经典是「简中汉化」下面那行说
+        self.egg_busy = False
         self.wake_seen = UI_STATE.get("wake", 0.0)     # 上一次处理的「又打开了一次插件」是哪一次
         self.wake_at = 0.0                # 状态那一行正显示着「已经开着了」：从什么时候开始的；0 = 没在显示
-        try:
-            import ctypes
-            ctypes.windll.shcore.SetProcessDpiAwareness(1)     # 高分屏上字不发虚
-        except Exception:
-            pass
-        self.root = root = tk.Tk()
-        root.withdraw()                   # 画好了再露面，免得先闪一下空窗口
-        self.px = max(1.0, root.winfo_fpixels("1i") / 96)
-        root.title(f"托子的小警察 v{VERSION}")
-        root.configure(bg=UI["bg"])
-        root.resizable(False, False)
-        root.protocol("WM_DELETE_WINDOW", self.on_close)
-        self._pick_scale()
-        self._load_images()
-        self._build()
-        self._title_bar()
-        self._set_icon()
-        root.deiconify()
-        self.overlay = None
-        if self.aram is not None:
+        self.alive = True                 # 这一套界面还在不在（换走以后是 False）
+        self.jobs = set()                 # 这一套界面排着的定时器
+        self.content = None               # 这一套界面最外面那个控件：拆的时候拆它
+        self.win_h = 0                    # 这一套界面要的窗口高度（屏幕像素）
+        if old is None:
             try:
-                self.overlay = AramOverlay(root, self.aram)        # 海克斯助手的标注层（平时看不见）
-                self.overlay.panel = AramPanel(root, self.aram, self.px)   # 选人梯队 + 英雄攻略的侧栏
-                self.overlay.badges = LoadingBadges(root, self.aram)       # 读条界面上的十人战绩标签
-            except Exception as e:
-                logger.warning(f"海克斯助手的标注层打不开，这次用不了: {e}")
-        root.after(100, self._tick_logs)
-        root.after(300, self._tick_state)
+                import ctypes
+                ctypes.windll.shcore.SetProcessDpiAwareness(1)     # 高分屏上字不发虚
+            except Exception:
+                pass
+            self.root = root = tk.Tk()
+            root.withdraw()               # 画好了再露面，免得先闪一下空窗口
+            self.overlay = None
+        else:
+            self.root, self.overlay = old.root, old.overlay
+            root = self.root
+        self.px = max(1.0, root.winfo_fpixels("1i") / 96)
+        try:
+            self._setup()
+        except Exception:
+            if old is None:
+                root.destroy()
+            elif self.content is not None:
+                self.content.destroy()
+            raise
+        root.title(f"托子的小警察 v{VERSION}")
+        root.protocol("WM_DELETE_WINDOW", self.on_close)
+        UI_STATE["window"] = self
+        if old is None:
+            self._set_icon()
+            root.deiconify()
+            if self.aram is not None:
+                try:
+                    self.overlay = AramOverlay(root, self.aram)        # 海克斯助手的标注层（平时看不见）
+                    self.overlay.panel = AramPanel(root, self.aram, self.px)   # 选人梯队 + 英雄攻略的侧栏
+                    self.overlay.badges = LoadingBadges(root, self.aram)       # 读条界面上的十人战绩标签
+                except Exception as e:
+                    logger.warning(f"海克斯助手的标注层打不开，这次用不了: {e}")
+            self._after(100, self._tick_logs)
+            self._after(300, self._tick_state)
+        else:
+            self._add_logs(old.kept_logs)
+            self._keep_on_screen()
+            if note:
+                self._notice(note, 5)
+            self._tick_logs()
+            self._tick_state()
 
-    # --- 尺寸和图片 ---
-    def _pick_scale(self):
-        """图片只备了固定几种缩放：挑不超过屏幕缩放、窗口又放得进屏幕的最大一种（超过 2 倍的屏幕拿小一号的图整数放大）"""
-        avail = self.root.winfo_screenheight()
+    def _after(self, ms, fn):
+        """过一会儿做一件事。换了皮肤以后，旧界面排着的事就不做了（它要动的控件已经拆掉）"""
+        box = []
+
+        def run():
+            self.jobs.discard(box[0])
+            if self.alive:
+                fn()
+        box.append(self.root.after(ms, run))
+        self.jobs.add(box[0])
+        return box[0]
+
+    def _work_rect(self):
+        """窗口所在那块屏幕去掉任务栏以后的区域（左, 上, 右, 下）；问不到就当是整块主屏幕"""
         try:
             import ctypes
             from ctypes import wintypes
-            rect = wintypes.RECT()
-            if ctypes.windll.user32.SystemParametersInfoW(0x30, 0, ctypes.byref(rect), 0):     # 主屏幕去掉任务栏以后的区域
-                avail = rect.bottom - rect.top
+
+            class MonitorInfo(ctypes.Structure):
+                _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", wintypes.RECT), ("rcWork", wintypes.RECT),
+                            ("dwFlags", wintypes.DWORD)]
+            u = ctypes.windll.user32
+            u.MonitorFromWindow.restype = ctypes.c_void_p
+            hwnd = u.GetParent(self.root.winfo_id()) or self.root.winfo_id()
+            info = MonitorInfo()
+            info.cbSize = ctypes.sizeof(MonitorInfo)
+            monitor = u.MonitorFromWindow(wintypes.HWND(hwnd), 1)          # 1 = 找不到就用主屏幕
+            if monitor and u.GetMonitorInfoW(ctypes.c_void_p(monitor), ctypes.byref(info)):
+                r = info.rcWork
+                return r.left, r.top, r.right, r.bottom
         except Exception:
             pass
-        self.avail = avail - int(44 * self.px)          # 再去掉标题栏和窗口边框
-        self.rows = 3 if self.aram is not None else 2   # 设置框里几行：简中汉化、自动接受、（海克斯助手）
-        self.card_h = 72 + UI_ROW * (self.rows - 1)
-        self.y_btn = UI_CARD_Y + self.card_h + 10
-        self.y_log = self.y_btn + UI_BTN_H + 8
-        self.y_foot = self.y_log + UI_LOG_H
-        self.base_h = self.y_foot + UI_FOOT_H
-        best = (1.0, 1)
-        for zoom in (1, 2):
-            for base in UI_SCALES:
-                if base * zoom <= self.px + 0.01 and self.base_h * base * zoom <= self.avail and base * zoom > best[0] * best[1]:
-                    best = (base, zoom)
-        self.img_scale, self.img_zoom = best
-        self.s = best[0] * best[1]
+        return 0, 0, self.root.winfo_screenwidth(), self.root.winfo_screenheight()
 
-    def _load_images(self):
-        folder = Path(getattr(sys, "_MEIPASS", "") or Path(__file__).resolve().parent) / "assets" / "ui" / str(int(self.img_scale * 100))
-        self.img = {}
-        for f in folder.glob("*.png"):
-            im = self.tk.PhotoImage(file=str(f))
-            self.img[f.stem] = im.zoom(self.img_zoom) if self.img_zoom > 1 else im
-        missing = [n for n in ("mascot", "card3", "card3x", "card2", "btn", "logbox", "sw_on", "knob") if n not in self.img]
-        if missing:
-            raise RuntimeError(f"界面图片不全（{folder}）")
-
-    def _title_bar(self):
-        """Windows 11：标题栏染成和窗口一样的奶油色、字用棕色。Windows 10 不支持，就是系统默认的浅色标题栏"""
-        try:
-            import ctypes
-            self.root.update()
-            hwnd = ctypes.windll.user32.GetParent(self.root.winfo_id())
-            for attr, color in ((35, UI["bg"]), (36, UI["ink"])):      # DWMWA_CAPTION_COLOR / DWMWA_TEXT_COLOR，值是 0x00BBGGRR
-                v = ctypes.c_int(int(color[5:7] + color[3:5] + color[1:3], 16))
-                ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, attr, ctypes.byref(v), ctypes.sizeof(v))
-        except Exception:
-            pass
+    def _keep_on_screen(self):
+        """换完皮肤窗口可能变高了：下沿伸到屏幕外面的话，整个窗口往上挪到刚好放得下（左右不动）"""
+        root = self.root
+        root.update_idletasks()
+        _, top, _, bottom = self._work_rect()
+        x, y = root.winfo_x(), root.winfo_y()
+        frame = max(0, root.winfo_rooty() - y) + int(8 * self.px)      # 标题栏 + 下边框
+        over = y + frame + self.win_h - bottom
+        if over > 0 and y > top:
+            root.geometry(f"+{x}+{max(top, y - over)}")
 
     def _set_icon(self):
         """标题栏 / 任务栏图标：和 exe 同一个 tuoz1.ico（打包时 --add-data 带进去）；找不到就画一个简化版，换掉 Tk 默认的羽毛"""
@@ -6543,6 +6561,187 @@ class CompanionWindow:
         except Exception:
             pass
 
+    def _animated(self) -> bool:
+        """系统设置里「显示动画」开没开；关了就不滑不弹，直接到位"""
+        try:
+            import ctypes
+            on = ctypes.c_int(1)
+            ctypes.windll.user32.SystemParametersInfoW(0x1042, 0, ctypes.byref(on), 0)
+            return bool(on.value)
+        except Exception:
+            return True
+
+    # --- 换皮肤 ---
+    # 过程：点「换皮肤」→ 等这一下点击处理完 → 旧界面的定时器全部取消、界面拆掉 → 在同一个窗口里画另一套：
+    # 窗口左上角不动，高度一步变成新皮肤的高度（下沿伸出屏幕就整个往上挪），标题栏跟着换颜色，
+    # 已经显示的日志原样带过去，展开着的细项收起来 → 新皮肤说一句「换好了，怎么换回去」。没有渐变（Tk 做不了整窗淡入淡出），
+    # 整个过程一两百毫秒。另一套画不出来（比如警帽猫的图片没带上）就把原来那套重新画回来，并在日志里说明
+    def switch_skin(self):
+        if self.alive and not UI_STATE.get("switching"):      # 正在换的那一下再点不算
+            self.root.after(1, self._switch)
+
+    def _switch(self):
+        if not self.alive or UI_STATE.get("switching"):
+            return
+        name = next(n for n in SKIN_CLASSES if n != self.SKIN)
+        root = self.root
+        if root.state() == "zoomed":            # 经典皮肤能最大化：先还原，新皮肤按自己的大小来
+            root.state("normal")
+        UI_STATE["switching"] = True
+        self._close()
+        args = (self.companion, self.keeper, self.worker, self.log_q)
+        try:
+            SKIN_CLASSES[name](*args, old=self, note="换好啦\n想换回去再点「换皮肤」")
+        except Exception as e:
+            logger.warning(f"「{SKIN_NAMES[name]}」皮肤打不开（{e}），还用「{SKIN_NAMES[self.SKIN]}」")
+            try:
+                type(self)(*args, old=self, note=f"「{SKIN_NAMES[name]}」皮肤打不开\n原因写在日志里了")
+            except Exception as e2:             # 原来那套也画不回来：窗口不要了，回到命令行（见 run_with_window）
+                logger.error(f"主窗口画不出来了（{e2}），改用命令行")
+                UI_STATE["window_lost"] = True
+                root.destroy()
+            return
+        finally:
+            UI_STATE["switching"] = False
+        config = self.companion.config
+        config["skin"] = name
+        threading.Thread(target=save_config, args=(config,), daemon=True).start()
+        logger.info(f"主窗口换成了「{SKIN_NAMES[name]}」皮肤")
+
+    def _close(self):
+        """拆掉这一套界面，窗口本身留着。已经显示的日志先记下来，给接手的那一套"""
+        self.alive = False
+        for job in list(self.jobs):
+            try:
+                self.root.after_cancel(job)
+            except Exception:
+                pass
+        self.jobs.clear()
+        try:
+            text = self.log.get("1.0", "end-1c")
+        except Exception:
+            text = ""
+        self.kept_logs = [ln for ln in text.split("\n") if ln]
+        if self.content is not None:
+            self.content.destroy()
+
+    # --- 和长相无关的动作 ---
+    def show_client(self):
+        """客户端已经开着：让它自己把大厅窗口调到前面（最小化了也会还原），不再重复启动"""
+        lcu = self.companion.lcu
+
+        def work():
+            try:
+                lcu.post("/riotclient/ux-show", timeout=5)
+                msg = "已切到游戏大厅"
+            except Exception as e:
+                msg = "没切过去，请在任务栏点英雄联盟"
+                logger.info(f"切到游戏大厅失败: {e}")
+            self.hint_override = (msg, time.time() + 4)
+        if lcu is not None:
+            threading.Thread(target=work, daemon=True).start()
+
+    def open_egg(self):
+        """点了「彩蛋功能」：在另一个窗口里开头像墙。加载和开浏览器放后台，这边先回一句话"""
+        if self.egg_busy:
+            return
+        self.egg_busy = True
+        self._egg_say("正在打开头像墙…", 20)
+        self._refresh_egg()
+
+        def work():
+            try:
+                msg = open_avatar_wall(self.companion)
+            except Exception as e:
+                msg = f"头像墙打不开：{type(e).__name__}"
+                logger.warning(f"{msg}: {e}")
+            self._egg_say(msg, 6, "打不开" in msg)      # 窗口那条线下一次刷新时显示
+            self.egg_busy = False
+        threading.Thread(target=work, daemon=True).start()
+
+    def toggle_console(self):
+        show_console(UI_STATE["console_hidden"])
+
+    def on_close(self):
+        if self.messagebox.askokcancel("退出小警察", "退出后不再上报战绩和开局情报，简中汉化也不会再自动保持。\n确定退出吗？",
+                                       parent=self.root):
+            self.root.destroy()
+
+    def _issue(self) -> str:
+        c = self.companion
+        return getattr(c, "account_issue", "") if c.lcu is not None else ""
+
+    def run(self):
+        self.root.mainloop()
+
+
+# 警帽猫皮肤：奶油底、棕色描边。形状（圆角框、键帽、开关、吉祥物、卡通字）是 assets/ui/ 里的图片，
+# 由 tools/make_ui_sprites.py 生成；会变的字（状态、提示、日志）还是 Tk 自己画。悬浮层仍然用上面那套海克斯金色
+UI = {"bg": "#FFF3EA", "ink": "#5B3529", "muted": "#7F5B4F", "line": "#F4E6DB", "bad": "#C2412D", "dim": "#A8958A", "hi": "#B4530A"}
+UI_SCALES = (1.0, 1.25, 1.5, 1.75, 2.0)     # assets/ui/ 里备了这几种屏幕缩放的图
+UI_W = 400                                  # 下面这些数都是 96 DPI 下的像素
+UI_CARD_Y, UI_ROW1, UI_ROW, UI_OPT = 172, 58, 52, 40      # 设置框的上沿、第一行高、其余每行高、细项每行高
+UI_BTN_H, UI_LOG_H, UI_FOOT_H = 81, 135, 36               # 启动按钮那块（含上面冒出来的键帽）、值班记录、最下面一行小字
+UI_SAY = {"launch": "say_idle", "busy": "say_busy", "show": "say_lobby", "ingame": "say_game"}
+UI_BTN_TEXT = {"launch": "t_launch", "busy": "t_busy", "show": "t_show", "ingame": "t_game"}
+
+
+class CompanionWindow(_MainWindow):
+    SKIN = "cat"
+
+    def _setup(self):
+        root = self.root
+        root.configure(bg=UI["bg"])
+        root.minsize(1, 1)
+        root.resizable(False, False)
+        self._pick_scale()
+        self._load_images()
+        self._build()
+        self._title_bar()
+
+    # --- 尺寸和图片 ---
+    def _pick_scale(self):
+        """图片只备了固定几种缩放：挑不超过屏幕缩放、窗口又放得进屏幕的最大一种（超过 2 倍的屏幕拿小一号的图整数放大）"""
+        _, top, _, bottom = self._work_rect()
+        self.avail = bottom - top - int(44 * self.px)   # 屏幕去掉任务栏，再去掉标题栏和窗口边框
+        self.rows = 3 if self.aram is not None else 2   # 设置框里几行：简中汉化、自动接受、（海克斯助手）
+        self.card_h = 72 + UI_ROW * (self.rows - 1)
+        self.y_btn = UI_CARD_Y + self.card_h + 10
+        self.y_log = self.y_btn + UI_BTN_H + 8
+        self.y_foot = self.y_log + UI_LOG_H
+        self.base_h = self.y_foot + UI_FOOT_H
+        best = (1.0, 1)
+        for zoom in (1, 2):
+            for base in UI_SCALES:
+                if base * zoom <= self.px + 0.01 and self.base_h * base * zoom <= self.avail and base * zoom > best[0] * best[1]:
+                    best = (base, zoom)
+        self.img_scale, self.img_zoom = best
+        self.s = best[0] * best[1]
+
+    def _load_images(self):
+        folder = Path(getattr(sys, "_MEIPASS", "") or Path(__file__).resolve().parent) / "assets" / "ui" / str(int(self.img_scale * 100))
+        self.img = {}
+        for f in folder.glob("*.png"):
+            im = self.tk.PhotoImage(file=str(f))
+            self.img[f.stem] = im.zoom(self.img_zoom) if self.img_zoom > 1 else im
+        missing = [n for n in ("mascot", "card3", "card3x", "card2", "btn", "logbox", "sw_on", "knob") if n not in self.img]
+        if missing:
+            raise RuntimeError(f"界面图片不全（{folder}）")
+
+    def _title_bar(self):
+        """Windows 11：标题栏染成和窗口一样的奶油色、字用棕色。Windows 10 不支持，就是系统默认的浅色标题栏"""
+        try:
+            import ctypes
+            self.root.update()
+            hwnd = ctypes.windll.user32.GetParent(self.root.winfo_id())
+            off = ctypes.c_int(0)
+            ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(off), ctypes.sizeof(off))     # 经典皮肤开过的深色标题栏
+            for attr, color in ((35, UI["bg"]), (36, UI["ink"])):      # DWMWA_CAPTION_COLOR / DWMWA_TEXT_COLOR，值是 0x00BBGGRR
+                v = ctypes.c_int(int(color[5:7] + color[3:5] + color[1:3], 16))
+                ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, attr, ctypes.byref(v), ctypes.sizeof(v))
+        except Exception:
+            pass
+
     def _p(self, n):
         return int(round(n * self.s))
 
@@ -6562,16 +6761,6 @@ class CompanionWindow:
             text = text[:-1]
         return text + "…"
 
-    def _animated(self) -> bool:
-        """系统设置里「显示动画」开没开；关了就不滑不弹，直接到位"""
-        try:
-            import ctypes
-            on = ctypes.c_int(1)
-            ctypes.windll.user32.SystemParametersInfoW(0x1042, 0, ctypes.byref(on), 0)
-            return bool(on.value)
-        except Exception:
-            return True
-
     # --- 画界面 ---
     # 整个窗口是一张画布。从上到下：吉祥物 + 标题 + 气泡 / 状态一行 /（账号有问题时的一行红字）/ 设置框 / 启动按钮 / 值班记录 / 一行小字。
     # 下面三组会整体上下挪：m1 = 设置框和它下面的全部（红字出现时让位）；m2 = 启动按钮和它下面的（细项展开时让位）；
@@ -6590,6 +6779,8 @@ class CompanionWindow:
         self.say_now = self.dot_now = None
         cv = self.cv = tk.Canvas(self.root, width=P(UI_W), height=self.cur_h, bg=UI["bg"], highlightthickness=0, bd=0)
         cv.pack(fill="both", expand=True)
+        self.content = cv
+        self.win_h = self.cur_h
         self.root.geometry(f"{P(UI_W)}x{self.cur_h}")
 
         def img(name, x, y, *tags):
@@ -6665,14 +6856,13 @@ class CompanionWindow:
                          height=(log_font.metrics("linespace") + gap) * 4, tags=("m1", "m2", "log"))
         self.log.tag_configure("ln", lmargin2=log_font.measure("00:00  "))
 
-        # 最下面一行小字：彩蛋功能（点了以后的回话写在它右边，几秒后自己消失）和完整日志
+        # 最下面一行小字：左边「彩蛋功能」（点了以后的回话由气泡说），右边「换皮肤」和「完整日志」
         self.egg_txt = txt(22, self.y_foot + 16, "彩蛋功能", 13, UI["muted"], tags=("m1", "m2", "m3"))
-        self.egg_msg = txt(88, self.y_foot + 16, "", 12, UI["muted"], tags=("m1", "m2", "m3"))
-        self.egg_note = ("", 0.0, False)        # (说什么, 说到什么时候, 是不是出错)
-        self.egg_busy = False
         self.logbtn_txt = None
         if console_is_ours():
             self.logbtn_txt = txt(378, self.y_foot + 16, "完整日志", 13, UI["muted"], "e", tags=("m1", "m2", "m3"))
+        self.skin_x = 310 if self.logbtn_txt is not None else 378          # 「换皮肤」右边缘在哪
+        self.skin_txt = txt(self.skin_x, self.y_foot + 16, "换皮肤", 13, UI["muted"], "e", tags=("m1", "m2", "m3"))
 
         cv.bind("<Motion>", lambda e: self._set_hover(self._hit(e)))
         cv.bind("<Leave>", lambda e: self._set_hover(None))
@@ -6723,7 +6913,7 @@ class CompanionWindow:
         ease = 1 + (back + 1) * (t - 1) ** 3 + back * (t - 1) ** 2
         sw["pos"] = sw["from"] + (sw["to"] - sw["from"]) * ease
         self._place_knob(sw)
-        sw["job"] = self.root.after(16, lambda: self._step_switch(name)) if t < 1 else None
+        sw["job"] = self._after(16, lambda: self._step_switch(name)) if t < 1 else None
 
     # --- 鼠标 ---
     def _regions(self):
@@ -6742,6 +6932,7 @@ class CompanionWindow:
         out.append(("btn", 20, self.y_btn + o2 + 20, 380, self.y_btn + o2 + UI_BTN_H))
         yf = self.y_foot + o3
         out.append(("egg", 14, yf + 2, 84, yf + 30))
+        out.append(("skin", self.skin_x - 48, yf + 2, self.skin_x + 6, yf + 30))
         if self.logbtn_txt is not None:
             out.append(("logbtn", 316, yf + 2, 386, yf + 30))
         return out
@@ -6757,7 +6948,7 @@ class CompanionWindow:
         return self.btn_mode == "ingame" or time.time() < self.launch_until
 
     def _set_hover(self, name):
-        """鼠标移到能点的地方：指针变成手；小字（细项 / 彩蛋功能 / 完整日志）从灰变深，启动按钮亮一点"""
+        """鼠标移到能点的地方：指针变成手；小字（细项 / 彩蛋功能 / 换皮肤 / 完整日志）从灰变深，启动按钮亮一点"""
         self.hover = name
         cv = self.cv
         cv.config(cursor="hand2" if name and not (name == "btn" and self._btn_dead()) else "")
@@ -6766,6 +6957,7 @@ class CompanionWindow:
             cv.itemconfigure(self.more_txt, fill=UI["ink"] if on else UI["muted"])
             cv.itemconfigure(self.chev, image=self.img[("chev_d" if self.aram_open else "chev_r") + ("_h" if on else "")])
         cv.itemconfigure(self.egg_txt, fill=UI["ink"] if name == "egg" else UI["muted"])
+        cv.itemconfigure(self.skin_txt, fill=UI["ink"] if name == "skin" else UI["muted"])
         if self.logbtn_txt is not None:
             cv.itemconfigure(self.logbtn_txt, fill=UI["ink"] if name == "logbtn" else UI["muted"])
         self._btn_look()
@@ -6810,9 +7002,18 @@ class CompanionWindow:
             self.toggle_aram_option(name[4:])
         else:
             {"zh": self.toggle_zh, "acc": self.toggle_accept, "hx": self.toggle_aram, "more": self.toggle_aram_menu,
-             "egg": self.open_egg, "logbtn": self.toggle_console}[name]()
+             "egg": self.open_egg, "skin": self.switch_skin, "logbtn": self.toggle_console}[name]()
 
     # --- 吉祥物和气泡 ---
+    def _egg_say(self, msg, seconds, bad=False):
+        self.hint_override = (msg, time.time() + seconds)      # 彩蛋功能的回话：这套皮肤里由气泡说
+
+    def _refresh_egg(self):
+        self._refresh_say()
+
+    def _notice(self, msg, seconds):
+        self._say(msg, seconds)
+
     def _say(self, msg, seconds):
         """让吉祥物的气泡说一句临时的话；到点后换回平时那句"""
         self.hint_override = (msg, time.time() + seconds)
@@ -6838,7 +7039,7 @@ class CompanionWindow:
         steps = (-4, -7, -9, -7, -4, 0, -2, -3, -2, 0)
         self.cv.coords(self.mascot, self._p(18), self._p(14 + steps[i]))
         if i + 1 < len(steps):
-            self.root.after(30, lambda: self._hop(i + 1))
+            self._after(30, lambda: self._hop(i + 1))
 
     # --- 整块上下挪 ---
     def _slide(self):
@@ -6864,7 +7065,7 @@ class CompanionWindow:
             self.cv.config(height=self.cur_h)
             self.root.geometry(f"{P(UI_W)}x{self.cur_h}")
             if i + 1 < len(frames):
-                self.root.after(30, lambda: step(i + 1))
+                self._after(30, lambda: step(i + 1))
             else:
                 self._settle()
         step(0)
@@ -6876,21 +7077,6 @@ class CompanionWindow:
             self.cv.itemconfigure("log", state="normal")
 
     # --- 交互 ---
-    def show_client(self):
-        """客户端已经开着：让它自己把大厅窗口调到前面（最小化了也会还原），不再重复启动"""
-        lcu = self.companion.lcu
-
-        def work():
-            try:
-                lcu.post("/riotclient/ux-show", timeout=5)
-                msg = "已切到游戏大厅"
-            except Exception as e:
-                msg = "没切过去，请在任务栏点英雄联盟"
-                logger.info(f"切到游戏大厅失败: {e}")
-            self.hint_override = (msg, time.time() + 4)
-        if lcu is not None:
-            threading.Thread(target=work, daemon=True).start()
-
     def start_game(self):
         self.launch_until = time.time() + 8
         self._btn_look()
@@ -6908,30 +7094,6 @@ class CompanionWindow:
                 logger.warning(msg)
             self.hint_override = (msg, time.time() + 6)
         threading.Thread(target=work, daemon=True).start()
-
-    def open_egg(self):
-        """点了「彩蛋功能」：在另一个窗口里开头像墙。加载和开浏览器放后台，这边先回一句话"""
-        if self.egg_busy:
-            return
-        self.egg_busy = True
-        self.egg_note = ("正在打开头像墙…", time.time() + 20, False)
-        self._refresh_egg()
-
-        def work():
-            try:
-                msg = open_avatar_wall(self.companion)
-            except Exception as e:
-                msg = f"头像墙打不开：{type(e).__name__}"
-                logger.warning(f"{msg}: {e}")
-            self.egg_note = (msg, time.time() + 6, "打不开" in msg)      # 窗口那条线下一秒刷新时显示
-            self.egg_busy = False
-        threading.Thread(target=work, daemon=True).start()
-
-    def _refresh_egg(self):
-        msg, until, bad = self.egg_note
-        room = 224 if self.logbtn_txt is not None else 290
-        self.cv.itemconfigure(self.egg_msg, text=self._clip(msg, 12, room) if time.time() < until else "",
-                              fill=UI["bad"] if bad else UI["muted"])
 
     def toggle_accept(self):
         on = not self.accepter.enabled
@@ -6991,15 +7153,19 @@ class CompanionWindow:
         self.cv.itemconfigure(self.hint_txt, text=self._clip(self.keeper.status(), 12, 264),
                               fill=UI["bad"] if self.keeper.last_error else UI["muted"])
 
-    def toggle_console(self):
-        show_console(UI_STATE["console_hidden"])
-
-    def on_close(self):
-        if self.messagebox.askokcancel("退出小警察", "退出后不再上报战绩和开局情报，简中汉化也不会再自动保持。\n确定退出吗？",
-                                       parent=self.root):
-            self.root.destroy()
-
     # --- 定时刷新 ---
+    def _add_logs(self, lines):
+        if not lines:
+            return
+        self.log.config(state="normal")
+        for ln in lines:                              # 换行加在前面：最后一行后面不留空行，4 行都用来显示字
+            self.log.insert("end", ("\n" if self.log.index("end-1c") != "1.0" else "") + ln, "ln")
+        over = int(self.log.index("end-1c").split(".")[0]) - LOG_LINES
+        if over > 0:
+            self.log.delete("1.0", f"{over + 1}.0")
+        self.log.see("end")
+        self.log.config(state="disabled")
+
     def _tick_logs(self):
         lines = []
         try:
@@ -7007,15 +7173,7 @@ class CompanionWindow:
                 lines.append(self.log_q.get_nowait())
         except Exception:
             pass
-        if lines:
-            self.log.config(state="normal")
-            for ln in lines:                          # 换行加在前面：最后一行后面不留空行，4 行都用来显示字
-                self.log.insert("end", ("\n" if self.log.index("end-1c") != "1.0" else "") + ln, "ln")
-            over = int(self.log.index("end-1c").split(".")[0]) - LOG_LINES
-            if over > 0:
-                self.log.delete("1.0", f"{over + 1}.0")
-            self.log.see("end")
-            self.log.config(state="disabled")
+        self._add_logs(lines)
         if UI_STATE.get("wake", 0.0) != self.wake_seen:
             self.wake_seen = UI_STATE.get("wake", 0.0)
             try:
@@ -7023,7 +7181,7 @@ class CompanionWindow:
             except Exception as e:
                 logger.debug(f"把窗口拿到前面时出错: {e}")
         self._refresh_say()                           # 后台线程留下的话（启动结果、切大厅结果）在这里露面
-        self.root.after(200, self._tick_logs)
+        self._after(200, self._tick_logs)
 
     # --- 又打开了一次插件：窗口回到最前面，状态那一行说一声「已经开着了」 ---
     # 过程：窗口还原、回到最前面（游戏在最前面时不抢，只让任务栏图标闪）→ 状态那行的字马上换成醒目的「已经开着了，不用再开一个」，
@@ -7075,11 +7233,7 @@ class CompanionWindow:
             p = 1 - (1 - (t - self.WAKE_HOLD) / self.WAKE_FADE) ** 3
             self.cv.itemconfigure(self.state_txt, fill=_mix(UI["hi"], UI["muted"], p))
             self._set_dot(rest if p > 0.5 else "ward_hi")
-        self.root.after(30, self._wake_step)
-
-    def _issue(self) -> str:
-        c = self.companion
-        return getattr(c, "account_issue", "") if c.lcu is not None else ""
+        self._after(30, self._wake_step)
 
     def _show_status(self):
         """状态那一行平时的样子：连没连上客户端、当前登录的号"""
@@ -7130,12 +7284,432 @@ class CompanionWindow:
         if self.aram is not None:
             self._set_switch("hx", self.aram.enabled)
         self._refresh_zh()
-        self._refresh_egg()
         self._refresh_say()
-        self.root.after(1000, self._tick_state)
+        self._after(1000, self._tick_state)
 
-    def run(self):
-        self.root.mainloop()
+
+
+
+# 经典皮肤：v1.14.0 及以前的主窗口，原样留着——深蓝底、金色字、勾选框，提醒的话写在「简中汉化」下面那一行。
+# 和那时候比只多了右上角的「换皮肤」
+CLASSIC_MIN_H = 495             # 这套皮肤的窗口最矮这么高（96 DPI 下的像素）：再矮日志就只剩一两行
+
+
+class ClassicWindow(_MainWindow):
+    SKIN = "classic"
+
+    def _setup(self):
+        root = self.root
+        root.configure(bg=HEX["bg"])
+        root.resizable(True, True)
+        self.win_h = int((CLASSIC_MIN_H + 15) * self.px)
+        root.minsize(int(380 * self.px), int(CLASSIC_MIN_H * self.px))
+        root.geometry(f"{int(400 * self.px)}x{self.win_h}")
+        self._build()
+        self._dark_title_bar()
+
+    def _dark_title_bar(self):
+        """Windows 10/11 的标题栏改成深色，和窗口一个颜色系"""
+        try:
+            import ctypes
+            self.root.update()
+            hwnd = ctypes.windll.user32.GetParent(self.root.winfo_id())
+            auto = ctypes.c_int(-1)         # 从警帽猫换过来的：先把它染的奶油色标题栏还给系统
+            for attr in (35, 36):
+                ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, attr, ctypes.byref(auto), ctypes.sizeof(auto))
+            on = ctypes.c_int(1)
+            for attr in (20, 19):           # DWMWA_USE_IMMERSIVE_DARK_MODE（新 / 旧版本号）
+                if ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, attr, ctypes.byref(on), ctypes.sizeof(on)) == 0:
+                    break
+        except Exception:
+            pass
+
+    def _p(self, n):
+        return int(n * self.px)
+
+    def _build(self):
+        tk = self.tk
+        root, pad = self.root, self._p(18)
+        body = tk.Frame(root, bg=HEX["bg"])
+        body.pack(fill="both", expand=True, padx=pad, pady=(self._p(14), pad))
+        self.content = body
+
+        head = tk.Frame(body, bg=HEX["bg"])
+        head.pack(fill="x")
+        tk.Label(head, text="托子的小警察", bg=HEX["bg"], fg=HEX["gold"], font=(UI_FONT, 13, "bold")).pack(side="left")
+        tk.Label(head, text=f"v{VERSION}", bg=HEX["bg"], fg=HEX["muted"], font=(UI_FONT, 9)).pack(side="left", padx=(6, 0), pady=(4, 0))
+        self.log_btn = None
+        if console_is_ours():
+            self.log_btn = tk.Label(head, text="完整日志", bg=HEX["bg"], fg=HEX["muted"], font=(UI_FONT, 9), cursor="hand2")
+            self.log_btn.pack(side="right", pady=(4, 0))
+            self.log_btn.bind("<Button-1>", lambda e: self.toggle_console())
+            self.log_btn.bind("<Enter>", lambda e: self.log_btn.config(fg=HEX["gold"]))
+            self.log_btn.bind("<Leave>", lambda e: self.log_btn.config(fg=HEX["muted"]))
+        self.skin_btn = tk.Label(head, text="换皮肤", bg=HEX["bg"], fg=HEX["muted"], font=(UI_FONT, 9), cursor="hand2")
+        self.skin_btn.pack(side="right", padx=(0, self._p(12) if self.log_btn is not None else 0), pady=(4, 0))
+        self.skin_btn.bind("<Button-1>", lambda e: self.switch_skin())
+        self.skin_btn.bind("<Enter>", lambda e: self.skin_btn.config(fg=HEX["gold"]))
+        self.skin_btn.bind("<Leave>", lambda e: self.skin_btn.config(fg=HEX["muted"]))
+
+        st = tk.Frame(body, bg=HEX["bg"])
+        st.pack(fill="x", pady=(self._p(10), 0))
+        self.dot = tk.Label(st, text="●", bg=HEX["bg"], fg=HEX["ok"], font=(UI_FONT, 9))
+        self.dot.pack(side="left")
+        self.state_lbl = tk.Label(st, text="已连上机器人", bg=HEX["bg"], fg=HEX["muted"], font=(UI_FONT, 9))
+        self.state_lbl.pack(side="left", padx=(4, 0))
+        self.count_lbl = tk.Label(st, text="", bg=HEX["bg"], fg=HEX["muted"], font=(UI_FONT, 9))
+        self.count_lbl.pack(side="right")
+        # 当前登录的号有问题（没绑定 / 令牌是别人的）时才出现的一行红字，详细说明在下面的日志里
+        self.issue_lbl = tk.Label(body, text="", bg=HEX["bg"], fg=HEX["bad"], font=(UI_FONT, 9), anchor="w")
+        self.issue_after = st
+        self.issue_shown = False
+
+        zh = tk.Frame(body, bg=HEX["bg"], cursor="hand2")
+        zh.pack(fill="x", pady=(self._p(16), 0))
+        self.box = tk.Label(zh, text="", width=2, bg=HEX["bg"], fg=HEX["gold"], font=(UI_FONT, 9, "bold"),
+                            highlightthickness=1, highlightbackground=HEX["gold"], highlightcolor=HEX["gold"])
+        self.box.pack(side="left")
+        self.zh_lbl = tk.Label(zh, text="简中汉化（文字 + 语音）", bg=HEX["bg"], fg=HEX["text"], font=(UI_FONT, 11))
+        self.zh_lbl.pack(side="left", padx=(self._p(8), 0))
+        for w in (zh, self.box, self.zh_lbl):
+            w.bind("<Button-1>", lambda e: self.toggle_zh())
+        self.hint = tk.Label(body, text="", bg=HEX["bg"], fg=HEX["muted"], font=(UI_FONT, 9), anchor="w", justify="left")
+        self.hint.pack(fill="x", pady=(self._p(4), 0))
+
+        # 自动接受对局：和简中汉化同样的勾选框
+        if self.accepter is not None:
+            acc = tk.Frame(body, bg=HEX["bg"], cursor="hand2")
+            acc.pack(fill="x", pady=(self._p(10), 0))
+            self.acc_box = tk.Label(acc, text="✓" if self.accepter.enabled else "", width=2, bg=HEX["bg"], fg=HEX["gold"],
+                                    font=(UI_FONT, 9, "bold"), highlightthickness=1,
+                                    highlightbackground=HEX["gold"], highlightcolor=HEX["gold"])
+            self.acc_box.pack(side="left")
+            acc_lbl = tk.Label(acc, text="自动接受对局", bg=HEX["bg"], fg=HEX["text"], font=(UI_FONT, 11))
+            acc_lbl.pack(side="left", padx=(self._p(8), 0))
+            for w in (acc, self.acc_box, acc_lbl):
+                w.bind("<Button-1>", lambda e: self.toggle_accept())
+
+        # 海克斯助手：同样的勾选框
+        if self.aram is not None:
+            hx = tk.Frame(body, bg=HEX["bg"], cursor="hand2")
+            hx.pack(fill="x", pady=(self._p(10), 0))
+            self.aram_box = tk.Label(hx, text="✓" if self.aram.enabled else "", width=2, bg=HEX["bg"], fg=HEX["gold"],
+                                     font=(UI_FONT, 9, "bold"), highlightthickness=1,
+                                     highlightbackground=HEX["gold"], highlightcolor=HEX["gold"])
+            self.aram_box.pack(side="left")
+            hx_lbl = tk.Label(hx, text="海克斯助手", bg=HEX["bg"], fg=HEX["text"], font=(UI_FONT, 11))
+            hx_lbl.pack(side="left", padx=(self._p(8), 0))
+            for w in (self.aram_box, hx_lbl):
+                w.bind("<Button-1>", lambda e: self.toggle_aram())
+            # 细项：点一下在下面展开几个小勾选框（缩进一格），再点收起；窗口跟着变高 / 变矮
+            self.aram_more = tk.Label(hx, text="细项 ▸", bg=HEX["bg"], fg=HEX["muted"], font=(UI_FONT, 9), cursor="hand2")
+            self.aram_more.pack(side="right")
+            self.aram_more.bind("<Button-1>", lambda e: self.toggle_aram_menu())
+            self.aram_more.bind("<Enter>", lambda e: self.aram_more.config(fg=HEX["gold"]))
+            self.aram_more.bind("<Leave>", lambda e: self.aram_more.config(fg=HEX["muted"]))
+            self.aram_row = hx
+            self.aram_open = False
+            self.aram_sub = tk.Frame(body, bg=HEX["bg"])
+            self.aram_sub_rows = {}
+            for key, label in ARAM_OPTIONS:
+                row = tk.Frame(self.aram_sub, bg=HEX["bg"], cursor="hand2")
+                row.pack(fill="x", pady=(self._p(7), 0), padx=(self._p(30), 0))
+                box = tk.Label(row, text="", width=2, bg=HEX["bg"], fg=HEX["gold"], font=(UI_FONT, 7, "bold"),
+                               highlightthickness=1, highlightbackground=HEX["line"], highlightcolor=HEX["line"])
+                box.pack(side="left")
+                lbl = tk.Label(row, text=label, bg=HEX["bg"], fg=HEX["text"], font=(UI_FONT, 10))
+                lbl.pack(side="left", padx=(self._p(8), 0))
+                for w in (row, box, lbl):
+                    w.bind("<Button-1>", lambda e, k=key: self.toggle_aram_option(k))
+                self.aram_sub_rows[key] = (box, lbl)
+            self._refresh_aram_sub()
+
+        # 彩蛋功能：单独一行小字，和「细项」「完整日志」同一种小字（平时灰、鼠标移上去变金）。点了在另一个窗口里开头像墙
+        egg = tk.Frame(body, bg=HEX["bg"])
+        egg.pack(fill="x", pady=(self._p(12), 0))
+        self.egg_lbl = tk.Label(egg, text="彩蛋功能", bg=HEX["bg"], fg=HEX["muted"], font=(UI_FONT, 9), cursor="hand2")
+        self.egg_lbl.pack(side="left")
+        # 点了以后的回话就写在这一行右边（正在打开 / 开了 / 为什么打不开），几秒后自己消失
+        self.egg_msg = tk.Label(egg, text="", bg=HEX["bg"], fg=HEX["muted"], font=(UI_FONT, 9), anchor="w")
+        self.egg_msg.pack(side="left", padx=(self._p(10), 0))
+        self.egg_note = ("", 0.0, False)        # (说什么, 说到什么时候, 是不是出错)
+        self.egg_lbl.bind("<Button-1>", lambda e: self.open_egg())
+        self.egg_lbl.bind("<Enter>", lambda e: self.egg_lbl.config(fg=HEX["gold"]))
+        self.egg_lbl.bind("<Leave>", lambda e: self.egg_lbl.config(fg=HEX["muted"]))
+
+        # 大按钮：金色描边。鼠标移上去描边变亮、底色提一点；按下去底色压暗；点完 8 秒内显示「启动中…」
+        self.btn_frame = tk.Frame(body, bg=HEX["gold"], cursor="hand2")
+        self.btn_frame.pack(fill="x", pady=(self._p(16), 0))
+        self.btn = tk.Label(self.btn_frame, text="英雄联盟，启动！", bg=HEX["btn"], fg=HEX["gold_hi"],
+                            font=(UI_FONT, 15, "bold"), pady=self._p(12), cursor="hand2")
+        self.btn.pack(fill="both", padx=2, pady=2)
+        for w in (self.btn_frame, self.btn):
+            w.bind("<Enter>", lambda e: self._btn_look("hover"))
+            w.bind("<Leave>", lambda e: self._btn_look("normal"))
+            w.bind("<ButtonPress-1>", lambda e: self._btn_look("down"))
+            w.bind("<ButtonRelease-1>", self._btn_release)
+
+        tk.Frame(body, bg=HEX["line"], height=1).pack(fill="x", pady=(self._p(16), self._p(8)))
+        self.log = tk.Text(body, bg=HEX["bg"], fg=HEX["log"], font=(UI_FONT, 9), relief="flat", borderwidth=0,
+                           highlightthickness=0, wrap="char", height=8, cursor="arrow", state="disabled",
+                           selectbackground=HEX["line"], spacing1=self._p(2))
+        self.log.pack(fill="both", expand=True)
+        try:
+            from tkinter import font as tkfont
+            indent = tkfont.Font(font=(UI_FONT, 9)).measure("00:00  ")
+        except Exception:
+            indent = 0
+        self.log.tag_configure("ln", lmargin2=indent)
+        self._refresh_zh()
+
+    # --- 交互 ---
+    def _btn_look(self, kind):
+        if time.time() < self.launch_until:
+            return
+        if self.btn_mode == "ingame":                       # 对局中：按钮压暗，鼠标移上去也不亮
+            self.btn.config(bg=HEX["btn"])
+            self.btn_frame.config(bg=HEX["line"])
+            return
+        bg = {"hover": HEX["btn_hover"], "down": HEX["btn_down"]}.get(kind, HEX["btn"])
+        self.btn.config(bg=bg)
+        self.btn_frame.config(bg=HEX["gold_hi"] if kind in ("hover", "down") else HEX["gold"])
+
+    def _btn_release(self, e):
+        inside = 0 <= e.x_root - self.btn_frame.winfo_rootx() <= self.btn_frame.winfo_width() and \
+            0 <= e.y_root - self.btn_frame.winfo_rooty() <= self.btn_frame.winfo_height()
+        self._btn_look("hover" if inside else "normal")
+        if inside and time.time() >= self.launch_until:
+            if self.btn_mode == "show":
+                self.show_client()
+            elif self.btn_mode == "ingame":
+                self.hint_override = ("正在对局中，打完再切回大厅", time.time() + 4)
+            else:
+                self.start_game()
+
+    def start_game(self):
+        self.launch_until = time.time() + 8
+        self.btn.config(text="启动中…", bg=HEX["btn_down"], fg=HEX["muted"])
+        self.btn_frame.config(bg=HEX["line"])
+
+        def work():
+            try:
+                self.keeper.ensure()
+                msg = launch_lol()
+            except Exception as e:
+                msg = f"启动失败：{e}"
+                logger.warning(msg)
+            self.hint_override = (msg, time.time() + 6)
+        threading.Thread(target=work, daemon=True).start()
+
+    def _egg_say(self, msg, seconds, bad=False):
+        self.egg_note = (msg, time.time() + seconds, bad)      # 彩蛋功能的回话：这套皮肤里写在「彩蛋功能」右边
+
+    def _notice(self, msg, seconds):
+        self.hint_override = (msg.replace("\n", "，"), time.time() + seconds)      # 这套皮肤里写在「简中汉化」下面那一行
+
+    def _refresh_egg(self):
+        msg, until, bad = self.egg_note
+        self.egg_msg.config(text=msg if time.time() < until else "", fg=HEX["bad"] if bad else HEX["muted"])
+
+    def toggle_accept(self):
+        on = not self.accepter.enabled
+        self.acc_box.config(text="✓" if on else "")
+        threading.Thread(target=self.accepter.set_enabled, args=(on,), daemon=True).start()
+
+    def _refresh_aram_sub(self):
+        """细项的勾和颜色：总开关关着时细项都变灰（勾还留着，表示重新打开后会恢复成这样）"""
+        master = self.aram.enabled
+        for key, (box, lbl) in self.aram_sub_rows.items():
+            on = self.aram.option(key)
+            box.config(text="✓" if on else "", fg=HEX["gold"] if master else HEX["line"],
+                       highlightbackground=HEX["gold"] if master and on else HEX["line"])
+            lbl.config(fg=HEX["text"] if master else HEX["muted"])
+
+    def toggle_aram_option(self, key):
+        if not self.aram.enabled:
+            self.hint_override = ("先把上面的「海克斯助手」勾上", time.time() + 3)
+            return
+        on = not self.aram.option(key)
+        self.aram.config[key] = on                    # 先改内存里的，勾马上变；写文件放后台
+        self._refresh_aram_sub()
+        threading.Thread(target=self.aram.set_option, args=(key, on), daemon=True).start()
+
+    def toggle_aram_menu(self):
+        """展开 / 收起细项。窗口高度分 4 步、约 120 毫秒变到位，细项在窗口开始变高时就出现"""
+        self.aram_open = not self.aram_open
+        self.aram_more.config(text="细项 ▾" if self.aram_open else "细项 ▸")
+        root = self.root
+        root.update_idletasks()
+        if self.aram_open:
+            self.aram_sub.pack(fill="x", after=self.aram_row)
+            root.update_idletasks()
+        delta = self.aram_sub.winfo_reqheight() * (1 if self.aram_open else -1)
+        if not self.aram_open:
+            self.aram_sub.pack_forget()
+        width, height = root.winfo_width(), root.winfo_height()
+        min_w = int(380 * self.px)
+        base_min = int(CLASSIC_MIN_H * self.px)
+        root.minsize(min_w, base_min + (self.aram_sub.winfo_reqheight() if self.aram_open else 0))
+        for step in range(1, 5):
+            self._after(step * 30, lambda s=step: root.geometry(f"{width}x{max(base_min, height + delta * s // 4)}"))
+
+    def toggle_aram(self):
+        on = not self.aram.enabled
+        self.aram_box.config(text="✓" if on else "")
+        self.aram.config["aram_helper"] = on          # 细项的灰 / 亮马上跟着变
+        self._refresh_aram_sub()
+        self.hint_override = (f"游戏要用无边框模式；没自动出来可以按 {self.aram.hotkey_name}" if on
+                              else "海克斯助手已关闭", time.time() + 5)
+        threading.Thread(target=self.aram.set_enabled, args=(on,), daemon=True).start()
+
+    def toggle_zh(self):
+        """勾选框马上变，改文件和查客户端进程放后台（查进程要一两百毫秒，别让窗口卡一下）"""
+        on = not self.keeper.enabled
+        self.box.config(text="✓" if on else "")
+        self.hint_override = ("正在改成简体中文…" if on else "正在恢复原来的语言…", time.time() + 1)
+        threading.Thread(target=self.keeper.set_enabled, args=(on,), daemon=True).start()
+
+    def _refresh_zh(self):
+        self.box.config(text="✓" if self.keeper.enabled else "")
+        msg, until = self.hint_override
+        self.hint.config(text=msg if time.time() < until else self.keeper.status(),
+                         fg=HEX["bad"] if self.keeper.last_error else HEX["muted"])
+
+    # --- 定时刷新 ---
+    def _add_logs(self, lines):
+        if not lines:
+            return
+        self.log.config(state="normal")
+        for ln in lines:
+            self.log.insert("end", ln + "\n", "ln")
+        over = int(self.log.index("end-1c").split(".")[0]) - LOG_LINES
+        if over > 0:
+            self.log.delete("1.0", f"{over + 1}.0")
+        self.log.see("end")
+        self.log.config(state="disabled")
+
+    def _tick_logs(self):
+        lines = []
+        try:
+            while True:
+                lines.append(self.log_q.get_nowait())
+        except Exception:
+            pass
+        self._add_logs(lines)
+        if UI_STATE.get("wake", 0.0) != self.wake_seen:
+            self.wake_seen = UI_STATE.get("wake", 0.0)
+            try:
+                self._wake()
+            except Exception as e:
+                logger.debug(f"把窗口拿到前面时出错: {e}")
+        self._after(200, self._tick_logs)
+
+    # --- 又打开了一次插件：窗口回到最前面，状态那一行说一声「已经开着了」 ---
+    # 过程：窗口还原、回到最前面（游戏在最前面时不抢，只让任务栏图标闪）→ 状态那行的字马上换成亮色的「已经开着了，不用再开一个」，
+    # 前面的圆点同时亮两下（每下 450 毫秒，亮起来快、暗下去慢）→ 一共停 3.2 秒 → 字用 0.8 秒从亮色暗回平时的灰色，
+    # 圆点回到平时的颜色，然后换回平时那句状态。全程只变颜色，版面不动。系统里关了动画的电脑上不闪不渐变，到点直接换回
+    WAKE_HOLD, WAKE_FADE, WAKE_PULSE = 3.2, 0.8, 0.45
+
+    def _wake(self):
+        import ctypes
+        u = ctypes.windll.user32
+        game = find_game_window()
+        hwnd = u.GetParent(self.root.winfo_id()) or self.root.winfo_id()
+        if game and game == int(u.GetForegroundWindow() or 0):
+            u.FlashWindow(hwnd, True)                 # 正在游戏里：不抢，任务栏图标闪一下
+        else:
+            self.root.deiconify()
+            self.root.lift()
+            self.root.attributes("-topmost", True)    # 先顶到最上面再放开：只调 lift 的话常常被别的窗口压着
+            self.root.after(400, lambda: self.root.attributes("-topmost", False))
+            u.SetForegroundWindow(hwnd)
+            self.root.focus_force()
+        animated = ctypes.c_int(1)
+        try:
+            u.SystemParametersInfoW(0x1042, 0, ctypes.byref(animated), 0)      # 系统设置里「显示动画」开没开
+        except Exception:
+            pass
+        restart = not self.wake_at
+        self.wake_at = time.time()
+        self.wake_animated = bool(animated.value)
+        self.state_lbl.config(text="已经开着了，不用再开一个", fg=HEX["gold_hi"])
+        self.dot.config(fg=HEX["gold_hi"])
+        if restart:
+            self._wake_step()
+
+    def _wake_step(self):
+        t = time.time() - self.wake_at
+        if not self.wake_at or t >= self.WAKE_HOLD + self.WAKE_FADE:
+            self.wake_at = 0.0
+            self._show_status()
+            return
+        rest = HEX["bad"] if self._issue() else HEX["ok"]
+        if not self.wake_animated:
+            self.dot.config(fg=HEX["gold"])
+        elif t < self.WAKE_PULSE * 2:                 # 圆点亮两下：每下从亮色缓缓暗到金色
+            p = (t % self.WAKE_PULSE) / self.WAKE_PULSE
+            self.dot.config(fg=_mix(HEX["gold_hi"], HEX["gold"], 1 - (1 - p) ** 3))
+        elif t < self.WAKE_HOLD:
+            self.dot.config(fg=HEX["gold"])
+        else:                                         # 收尾：字暗回灰色，圆点回到平时的颜色
+            p = 1 - (1 - (t - self.WAKE_HOLD) / self.WAKE_FADE) ** 3
+            self.state_lbl.config(fg=_mix(HEX["gold_hi"], HEX["muted"], p))
+            self.dot.config(fg=_mix(HEX["gold"], rest, p))
+        self._after(30, self._wake_step)
+
+    def _show_status(self):
+        """状态那一行平时的样子：连没连上客户端、当前登录的号"""
+        c = self.companion
+        if c.lcu is not None:
+            name = c.summoner.get("gameName") or c.summoner.get("displayName") or ""
+            self.state_lbl.config(text=f"已连上机器人 · 客户端 {name}".rstrip(), fg=HEX["muted"])
+        else:
+            self.state_lbl.config(text="已连上机器人 · 等待客户端", fg=HEX["muted"])
+        self.dot.config(fg=HEX["bad"] if self._issue() else HEX["ok"])
+
+    def _tick_state(self):
+        if not self.worker.is_alive():          # 主循环退出（比如自动更新换了新版本）：窗口跟着关
+            self.root.destroy()
+            return
+        c = self.companion
+        issue = self._issue()
+        if not self.wake_at:                    # 正显示着「已经开着了」的那几秒先不动这一行
+            self._show_status()
+        if issue:
+            self.issue_lbl.config(text=f"⚠ {issue}，怎么办看下面的日志")
+            if not self.issue_shown:
+                self.issue_lbl.pack(fill="x", after=self.issue_after, pady=(self._p(2), 0))
+                self.issue_shown = True
+        elif self.issue_shown:
+            self.issue_lbl.pack_forget()
+            self.issue_shown = False
+        day, n = UI_STATE["uploads"]
+        self.count_lbl.config(text=f"今天播报 {n if day == time.strftime('%Y-%m-%d') else 0} 局")
+        if self.log_btn is not None:
+            self.log_btn.config(text="收起日志" if not UI_STATE["console_hidden"] else "完整日志")
+        if self.launch_until and time.time() >= self.launch_until:
+            self.launch_until = 0.0
+            self.btn_mode = ""                  # 下面按当前状态重新设置按钮
+        if not self.launch_until:
+            if c.lcu is None:
+                mode = "launch"
+            elif c.last_phase in IN_GAME_PHASES:
+                mode = "ingame"
+            else:
+                mode = "show"
+            if mode != self.btn_mode:
+                self.btn_mode = mode
+                text = {"launch": "英雄联盟，启动！", "show": "切到游戏大厅", "ingame": "对局中"}[mode]
+                self.btn.config(text=text, fg=HEX["muted"] if mode == "ingame" else HEX["gold_hi"],
+                                cursor="arrow" if mode == "ingame" else "hand2")
+                self.btn_frame.config(cursor="arrow" if mode == "ingame" else "hand2")
+                self._btn_look("normal")
+        self._refresh_zh()
+        self._refresh_egg()
+        self._after(1000, self._tick_state)
+
+
+SKIN_CLASSES = {"cat": CompanionWindow, "classic": ClassicWindow}      # 排在前面的是默认
 
 
 def run_with_window(companion, keeper: LocaleKeeper) -> int:
@@ -7157,19 +7731,32 @@ def run_with_window(companion, keeper: LocaleKeeper) -> int:
         except Exception as e:
             logger.error(f"插件主循环出错: {e}", exc_info=True)
     worker = threading.Thread(target=work, daemon=True, name="companion")
-    try:
-        win = CompanionWindow(companion, keeper, worker, log_q)
-    except Exception as e:
+    # 先开上次选的那套皮肤（没选过就是警帽猫）；它开不了（比如图片没带上）就开另一套，都开不了才退回命令行
+    want = companion.config.get("skin")
+    order = ([want] if want in SKIN_CLASSES else []) + [n for n in SKIN_CLASSES if n != want]
+    win, why = None, ""
+    for name in order:
+        try:
+            win = SKIN_CLASSES[name](companion, keeper, worker, log_q)
+            break
+        except Exception as e:
+            why = str(e)
+            logger.warning(f"「{SKIN_NAMES[name]}」皮肤打不开（{e}）")
+    if win is None:
         logging.getLogger().removeHandler(handler)
-        logger.warning(f"窗口打不开（{e}），只用命令行。")
+        logger.warning(f"窗口打不开（{why}），只用命令行。")
         companion.run()
         return 0
     worker.start()
     threading.Thread(target=resume_avatar_wall, args=(companion,), daemon=True).start()
-    logger.info("窗口已打开。黑色命令行窗口已隐藏，点窗口右下角「完整日志」可以再显示。" if console_is_ours()
+    corner = "右上角" if win.SKIN == "classic" else "右下角"
+    logger.info(f"窗口已打开。黑色命令行窗口已隐藏，点窗口{corner}「完整日志」可以再显示。" if console_is_ours()
                 else "窗口已打开。")
     show_console(False)
     win.run()
+    if UI_STATE.get("window_lost"):             # 换皮肤时两套都画不出来：窗口没了，插件接着在命令行里跑
+        show_console(True)
+        worker.join()
     return 0
 
 
