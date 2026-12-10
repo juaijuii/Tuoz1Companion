@@ -52,7 +52,7 @@ import urllib.request
 from pathlib import Path
 
 APP_NAME = "Tuoz1 Companion"
-VERSION = "1.16.0"
+VERSION = "1.17.0"
 PROTOCOL_VERSION = 1
 SERVER_URL = "http://api.tuoz1bot.com:5016"   # 机器人地址写死；--server 只能临时覆盖，不会写进配置
 
@@ -6405,6 +6405,155 @@ class AramPanel:
         self.root.after(wait, self._watch_key)
 
 
+# 微信交流群的二维码
+# 微信群的二维码 7 天就过期，不能放在安装包里。官网公告的配图就是当前有效的那张（管理员过期前会换新的），
+# 所以插件每次启动从官网取一次、存在配置文件夹里，主窗口点「微信交流群」时显示；
+# 插件开了很久（超过 GROUP_QR_STALE 秒）或者上次没取到，点开的时候再取一次。没联网时显示上次存下来的那张
+SITE_URL = "https://tuoz1bot.com"
+GROUP_QR_MAX_BYTES = 8 * 1024 * 1024        # 官网上传时限制 5 MB，这里留点余量
+GROUP_QR_STALE = 6 * 3600
+GROUP_QR_KINDS = ((b"\xff\xd8\xff", ".jpg"), (b"\x89PNG\r\n\x1a\n", ".png"), (b"GIF8", ".gif"), (b"BM", ".bmp"))
+
+
+class GroupQrError(Exception):
+    """没取到二维码，原因是可以直接说给玩家听的一句话"""
+
+
+class GroupQr:
+    def __init__(self, folder: Path):
+        self.folder = folder
+        self.meta_path = folder / "wechat_qr.json"
+        self.busy = False               # 正在取
+        self.error = ""                 # 最近一次没取到的原因；取到了是空的
+        self.file, self.at, self.url = None, 0.0, ""      # 存下来的那张图、什么时候取的、官网上的地址
+        try:
+            meta = json.loads(self.meta_path.read_text(encoding="utf-8"))
+            name = str(meta.get("file") or "")
+            if re.fullmatch(r"wechat_qr\.(jpg|png|gif|bmp)", name) and (folder / name).is_file():
+                self.file, self.at, self.url = folder / name, float(meta.get("at") or 0), str(meta.get("url") or "")
+        except Exception:
+            pass
+
+    def refresh(self) -> None:
+        """在后台取一次；已经在取就不重复"""
+        if self.busy:
+            return
+        self.busy = True
+        threading.Thread(target=self._work, daemon=True, name="group-qr").start()
+
+    def _work(self) -> None:
+        try:
+            self._fetch()
+            self.error = ""
+            logger.debug(f"微信交流群的二维码已从官网取到: {self.url}")
+        except Exception as e:
+            if isinstance(e, GroupQrError):
+                self.error = str(e)
+            elif isinstance(e, (HttpError, urllib.error.HTTPError)):       # 官网连上了，但它没给
+                self.error = f"官网没给（HTTP {getattr(e, 'status', None) or getattr(e, 'code', '?')}）"
+            else:
+                self.error = f"连不上官网（{_why(e)}）"
+            logger.debug(f"微信交流群的二维码没取到: {self.error}")
+        finally:
+            self.busy = False
+
+    def _fetch(self) -> None:
+        data = _http_json("GET", f"{SITE_URL}/api/data/announcement", {}, timeout=15)
+        note = data.get("announcement") if isinstance(data, dict) else None
+        url = str((note or {}).get("image_url") or "").strip()
+        if not url:
+            raise GroupQrError("官网公告里现在没有二维码")
+        if not url.lower().startswith("https://"):
+            raise GroupQrError("官网公告里的图片地址不对")
+        req = urllib.request.Request(url, headers={"User-Agent": f"tuoz1-companion/{VERSION}"})
+        with _open(req, 30) as resp:
+            raw = resp.read(GROUP_QR_MAX_BYTES + 1)
+        if len(raw) > GROUP_QR_MAX_BYTES:
+            raise GroupQrError("官网公告里的图片太大")
+        ext = next((e for magic, e in GROUP_QR_KINDS if raw.startswith(magic)), "")
+        if not ext:
+            raise GroupQrError("官网公告里的配图不是 JPG / PNG，这里显示不了")
+        self.folder.mkdir(parents=True, exist_ok=True)
+        dest = self.folder / f"wechat_qr{ext}"
+        tmp = self.folder / "wechat_qr.tmp"
+        tmp.write_bytes(raw)
+        for attempt in range(3):                    # 窗口正好在读旧的那张时换不进去，稍等再换
+            try:
+                os.replace(tmp, dest)
+                break
+            except OSError:
+                if attempt == 2:
+                    raise
+                time.sleep(0.3)
+        for _, other in GROUP_QR_KINDS:             # 上次是另一种格式的：旧的那张不留
+            if other != ext:
+                try:
+                    (self.folder / f"wechat_qr{other}").unlink()
+                except OSError:
+                    pass
+        at = time.time()
+        self.meta_path.write_text(json.dumps({"file": dest.name, "at": at, "url": url}), encoding="utf-8")
+        self.file, self.at, self.url = dest, at, url
+
+
+GROUP_QR = GroupQr(DATA_DIR)
+
+
+def fit_image_png(src: Path, dest: Path, max_w: int, max_h: int) -> tuple[int, int]:
+    """把一张图（JPG / PNG / GIF / BMP）按比例缩到 max_w × max_h 以内（小图不放大），存成 PNG，返回缩完的宽高。
+    Tk 自己只认 PNG 和 GIF、也不会缩放；这里用 Windows 自带的 GDI+ 读图和缩图，不用另外装库"""
+    import ctypes
+    import uuid
+    from ctypes import wintypes
+
+    class StartupInput(ctypes.Structure):
+        _fields_ = [("GdiplusVersion", ctypes.c_uint32), ("DebugEventCallback", ctypes.c_void_p),
+                    ("SuppressBackgroundThread", wintypes.BOOL), ("SuppressExternalCodecs", wintypes.BOOL)]
+    g = ctypes.windll.gdiplus
+    token = ctypes.c_size_t()
+    if g.GdiplusStartup(ctypes.byref(token), ctypes.byref(StartupInput(1, None, False, False)), None) != 0:
+        raise RuntimeError("系统的图片组件（GDI+）起不来")
+    image, bitmap, canvas = ctypes.c_void_p(), ctypes.c_void_p(), ctypes.c_void_p()
+    try:
+        if g.GdipLoadImageFromFile(ctypes.c_wchar_p(str(src)), ctypes.byref(image)) != 0:
+            raise RuntimeError("这张图片读不出来")
+        w, h = ctypes.c_uint(), ctypes.c_uint()
+        g.GdipGetImageWidth(image, ctypes.byref(w))
+        g.GdipGetImageHeight(image, ctypes.byref(h))
+        if not w.value or not h.value:
+            raise RuntimeError("这张图片是空的")
+        scale = min(max_w / w.value, max_h / h.value, 1.0)
+        nw, nh = max(1, int(round(w.value * scale))), max(1, int(round(h.value * scale)))
+        if g.GdipCreateBitmapFromScan0(nw, nh, 0, 0x21808, None, ctypes.byref(bitmap)) != 0:      # 24 位 RGB
+            raise RuntimeError("缩图时内存不够")
+        if g.GdipGetImageGraphicsContext(bitmap, ctypes.byref(canvas)) != 0:
+            raise RuntimeError("缩图失败")
+        g.GdipGraphicsClear(canvas, ctypes.c_uint32(0xFFFFFFFF))
+        g.GdipSetInterpolationMode(canvas, 7)       # 高质量双三次：二维码缩小以后边缘还是清楚的
+        g.GdipSetPixelOffsetMode(canvas, 2)
+        if g.GdipDrawImageRectI(canvas, image, 0, 0, nw, nh) != 0:
+            raise RuntimeError("缩图失败")
+        png = (ctypes.c_byte * 16).from_buffer_copy(uuid.UUID("{557CF406-1A04-11D3-9A73-0000F81EF32E}").bytes_le)
+        if g.GdipSaveImageToFile(bitmap, ctypes.c_wchar_p(str(dest)), png, None) != 0:
+            raise RuntimeError("缩好的图存不下来")
+        return nw, nh
+    finally:
+        if canvas:
+            g.GdipDeleteGraphics(canvas)
+        if bitmap:
+            g.GdipDisposeImage(bitmap)
+        if image:
+            g.GdipDisposeImage(image)
+        g.GdiplusShutdown(token)
+
+
+def _when(at: float) -> str:
+    """一个时刻怎么说：今天的只说几点几分，别的日子带上几月几日"""
+    t = time.localtime(at)
+    clock = time.strftime("%H:%M", t)
+    return f"今天 {clock}" if time.strftime("%Y%m%d", t) == time.strftime("%Y%m%d") else f"{t.tm_mon} 月 {t.tm_mday} 日 {clock}"
+
+
 # 主窗口有两套皮肤，点窗口里的「换皮肤」来回切，选了哪套记在配置文件的 skin 里（没有这一项就是警帽猫）：
 #   cat      警帽猫：奶油底、棕色描边，左上角是吉祥物和气泡（CompanionWindow，v1.15.0 起的样子）
 #   classic  经典：深蓝底、金色字、勾选框（ClassicWindow，v1.14.0 及以前的样子，嫌警帽猫花哨的可以换回它）
@@ -6414,7 +6563,7 @@ SKIN_NAMES = {"cat": "警帽猫", "classic": "经典"}
 
 class _MainWindow:
     """两套皮肤共用的部分：窗口本身、图标、悬浮层、定时器、换皮肤，还有和长相无关的几个动作。
-    每套皮肤自己要有：_setup（画界面）、_add_logs、_tick_logs、_tick_state、_egg_say、_refresh_egg、_notice"""
+    每套皮肤自己要有：_setup（画界面）、_add_logs、_tick_logs、_tick_state、_egg_say、_refresh_egg、_notice、_look"""
     SKIN = ""
 
     def __init__(self, companion, keeper: LocaleKeeper, worker: threading.Thread, log_q, old=None, note=""):
@@ -6436,6 +6585,7 @@ class _MainWindow:
         self.jobs = set()                 # 这一套界面排着的定时器
         self.content = None               # 这一套界面最外面那个控件：拆的时候拆它
         self.win_h = 0                    # 这一套界面要的窗口高度（屏幕像素）
+        self.panel = None                 # 「微信交流群」的面板：开着的时候是那块盖在主界面上的框
         if old is None:
             try:
                 import ctypes
@@ -6641,8 +6791,149 @@ class _MainWindow:
         except Exception:
             text = ""
         self.kept_logs = [ln for ln in text.split("\n") if ln]
+        if self.panel is not None:
+            self.root.unbind("<Escape>")
+            self.panel.destroy()
+            self.panel = None
         if self.content is not None:
             self.content.destroy()
+
+    # --- 微信交流群 ---
+    # 点「微信交流群」：一块和窗口一样大的面板从窗口底部升上来，盖住主界面（约 130 毫秒、6 步，先快后慢；系统关了动画就直接出现）。
+    # 面板从上到下：标题「微信交流群」和右上角的「关闭」/ 一句说明 / 二维码 / 一行小字（这张是什么时候从官网取的）和「重新获取」。
+    # 上面两行和下面两行的位置是固定的，中间全给二维码，按窗口现在的大小缩到放得下。
+    # 二维码还没取到时，图的位置是一块空框，写着「正在从官网取二维码…」；取到了原地换成图，上下的字不动。
+    # 点「关闭」或按 Esc：面板滑下去，露出主界面。面板开着时后面的主界面照常刷新，只是点不到
+    PANEL_STEPS = (0.42, 0.7, 0.86, 0.95, 0.99, 1.0)
+
+    def open_group(self):
+        if self.panel is not None or not self.alive:
+            return
+        tk, root, look = self.tk, self.root, self._look()
+        u, bg = look["u"], look["bg"]
+
+        def P(n):
+            return int(round(n * u))
+
+        def font(size, bold=False):
+            return (UI_FONT, -max(1, P(size)), "bold") if bold else (UI_FONT, -max(1, P(size)))
+
+        def link(parent, text, command):
+            lbl = tk.Label(parent, text=text, bg=bg, fg=look["muted"], font=font(13), cursor="hand2")
+            lbl.bind("<Button-1>", lambda e: command())
+            lbl.bind("<Enter>", lambda e: lbl.config(fg=look["hover"]))
+            lbl.bind("<Leave>", lambda e: lbl.config(fg=look["muted"]))
+            return lbl
+        root.update_idletasks()
+        width, height = root.winfo_width(), root.winfo_height()
+        panel = self.panel = tk.Frame(root, bg=bg)
+        head = tk.Frame(panel, bg=bg)
+        head.pack(side="top", fill="x", padx=P(20), pady=(P(16), 0))
+        tk.Label(head, text="微信交流群", bg=bg, fg=look["title"], font=font(17, True)).pack(side="left")
+        link(head, "关闭", self.close_group).pack(side="right", pady=(P(4), 0))
+        tk.Label(panel, text="用微信扫一扫进群：反馈问题、组队开黑", bg=bg, fg=look["muted"], font=font(12),
+                 anchor="w").pack(side="top", fill="x", padx=P(20), pady=(P(4), 0))
+        foot = tk.Frame(panel, bg=bg)
+        foot.pack(side="bottom", fill="x", padx=P(20), pady=(0, P(14)))
+        link(foot, "重新获取", self._group_again).pack(side="bottom", anchor="w", pady=(P(4), 0))
+        self.qr_note = tk.Label(foot, text="", bg=bg, fg=look["muted"], font=font(12), anchor="nw", justify="left",
+                                wraplength=width - P(40), height=2)
+        self.qr_note.pack(side="bottom", fill="x")
+        holder = tk.Frame(panel, bg=bg)
+        holder.pack(side="top", fill="both", expand=True, pady=P(12))
+        edge = look["edge_w"]
+        self.qr_room = (width - P(40) - 2 * edge, max(P(120), height - P(16 + 26 + 4 + 18 + 12 + 12 + 40 + 24 + 14) - 2 * edge))
+        blank_w = min(self.qr_room[0], int(self.qr_room[1] * 0.69))        # 还没有图时空框的大小：按手机截图的长宽比
+        self.qr_lbl = tk.Label(holder, bg=look["box"], fg=look["muted"], font=font(13), text="", bd=0,
+                               highlightthickness=edge, highlightbackground=look["edge"], highlightcolor=look["edge"])
+        self.qr_lbl.place(relx=0.5, rely=0.5, anchor="center", width=blank_w + 2 * edge, height=int(blank_w / 0.69) + 2 * edge)
+        self.qr_lbl.bind("<Button-1>", lambda e: self._group_open_file())
+        self.qr_img, self.qr_shown, self.qr_broken = None, None, False
+        qr = GROUP_QR
+        if qr.file is None or qr.error or time.time() - qr.at > GROUP_QR_STALE:
+            qr.refresh()
+        self._group_tick()
+        root.bind("<Escape>", lambda e: self.close_group())
+        steps = self.PANEL_STEPS if self._animated() else (1.0,)
+
+        def rise(i):
+            if self.panel is not panel:
+                return
+            panel.place(x=0, y=int(round(height * (1 - steps[i]))), relwidth=1, relheight=1)
+            panel.lift()
+            if i + 1 < len(steps):
+                self._after(22, lambda: rise(i + 1))
+        rise(0)
+
+    def close_group(self):
+        panel = self.panel
+        if panel is None:
+            return
+        self.panel = None
+        self.root.unbind("<Escape>")
+        height = self.root.winfo_height()
+        steps = self.PANEL_STEPS if self._animated() else (1.0,)
+
+        def sink(i):
+            if i < len(steps) - 1:
+                panel.place(x=0, y=int(round(height * steps[i])), relwidth=1, relheight=1)
+                self._after(22, lambda: sink(i + 1))
+            else:
+                panel.destroy()
+        sink(0)
+
+    def _group_again(self):
+        GROUP_QR.refresh()
+        self._group_show()
+
+    def _group_open_file(self):
+        """面板里显示不出来的图：点一下，交给电脑上的看图软件打开"""
+        if self.qr_broken and GROUP_QR.file is not None:
+            try:
+                os.startfile(str(GROUP_QR.file))
+            except Exception as e:
+                logger.info(f"二维码图片打不开: {e}")
+
+    def _group_tick(self):
+        if self.panel is None:
+            return
+        try:
+            self._group_show()
+        except Exception as e:
+            logger.debug(f"微信交流群面板刷新出错: {e}")
+        self._after(250, self._group_tick)
+
+    def _group_show(self):
+        """按现在的情况刷新面板：有图就显示图（换了新图就重画），下面那行小字说这张是什么时候取的、或者为什么没取到"""
+        qr, look = GROUP_QR, self._look()
+        edge = look["edge_w"]
+        key = (str(qr.file), qr.at)
+        if qr.file is not None and key != self.qr_shown:
+            self.qr_shown = key
+            try:
+                view = qr.folder / "wechat_qr_view.png"
+                fit_image_png(qr.file, view, *self.qr_room)
+                img = self.tk.PhotoImage(file=str(view))
+                self.qr_img, self.qr_broken = img, False
+                self.qr_lbl.config(image=img, text="", cursor="", bg="#FFFFFF")
+                self.qr_lbl.place_configure(width=img.width() + 2 * edge, height=img.height() + 2 * edge)
+            except Exception as e:
+                logger.info(f"二维码图片在窗口里显示不出来（{e}）")
+                self.qr_img, self.qr_broken = None, True
+                self.qr_lbl.config(image="", text="这张图在这里显示不出来\n点这里用看图软件打开", cursor="hand2", bg=look["box"])
+        if qr.file is None:
+            self.qr_lbl.config(text="正在从官网取二维码…" if qr.busy else "没有二维码")
+        # 这行小字最多两行，在哪儿换行是写死的：Tk 的标签只会在空格处折行，一长串汉字折不了
+        why = qr.error if len(qr.error) <= 30 else qr.error[:29] + "…"
+        if qr.busy:
+            note, bad = ("正在从官网取最新的二维码…" if qr.file is not None else "第一次取要几秒钟"), False
+        elif qr.file is None:
+            note, bad = f"没取到：{why or '还没取'}\n点「重新获取」再试，或者到官网 tuoz1bot.com 看公告", True
+        elif qr.error:
+            note, bad = f"刚才没取到新的：{why}\n这张是 {_when(qr.at)} 取的，可能已经过期", True
+        else:
+            note, bad = f"{_when(qr.at)} 从官网取的\n群二维码 7 天换一张，扫出来说过期了就点「重新获取」", False
+        self.qr_note.config(text=note, fg=look["bad"] if bad else look["muted"])
 
     # --- 和长相无关的动作 ---
     def show_client(self):
@@ -6857,8 +7148,9 @@ class CompanionWindow(_MainWindow):
                          height=(log_font.metrics("linespace") + gap) * 4, tags=("m1", "m2", "log"))
         self.log.tag_configure("ln", lmargin2=log_font.measure("00:00  "))
 
-        # 最下面一行小字：左边「彩蛋功能」（点了以后的回话由气泡说），右边「换皮肤」和「完整日志」
+        # 最下面一行小字：左边「彩蛋功能」（点了以后的回话由气泡说）和「微信交流群」，右边「换皮肤」和「完整日志」
         self.egg_txt = txt(22, self.y_foot + 16, "彩蛋功能", 13, UI["muted"], tags=("m1", "m2", "m3"))
+        self.group_txt = txt(92, self.y_foot + 16, "微信交流群", 13, UI["muted"], tags=("m1", "m2", "m3"))
         self.logbtn_txt = None
         if console_is_ours():
             self.logbtn_txt = txt(378, self.y_foot + 16, "完整日志", 13, UI["muted"], "e", tags=("m1", "m2", "m3"))
@@ -6933,6 +7225,7 @@ class CompanionWindow(_MainWindow):
         out.append(("btn", 20, self.y_btn + o2 + 20, 380, self.y_btn + o2 + UI_BTN_H))
         yf = self.y_foot + o3
         out.append(("egg", 14, yf + 2, 84, yf + 30))
+        out.append(("group", 84, yf + 2, 166, yf + 30))
         out.append(("skin", self.skin_x - 48, yf + 2, self.skin_x + 6, yf + 30))
         if self.logbtn_txt is not None:
             out.append(("logbtn", 316, yf + 2, 386, yf + 30))
@@ -6949,7 +7242,7 @@ class CompanionWindow(_MainWindow):
         return self.btn_mode == "ingame" or time.time() < self.launch_until
 
     def _set_hover(self, name):
-        """鼠标移到能点的地方：指针变成手；小字（细项 / 彩蛋功能 / 换皮肤 / 完整日志）从灰变深，启动按钮亮一点"""
+        """鼠标移到能点的地方：指针变成手；小字（细项 / 彩蛋功能 / 微信交流群 / 换皮肤 / 完整日志）从灰变深，启动按钮亮一点"""
         self.hover = name
         cv = self.cv
         cv.config(cursor="hand2" if name and not (name == "btn" and self._btn_dead()) else "")
@@ -6958,6 +7251,7 @@ class CompanionWindow(_MainWindow):
             cv.itemconfigure(self.more_txt, fill=UI["ink"] if on else UI["muted"])
             cv.itemconfigure(self.chev, image=self.img[("chev_d" if self.aram_open else "chev_r") + ("_h" if on else "")])
         cv.itemconfigure(self.egg_txt, fill=UI["ink"] if name == "egg" else UI["muted"])
+        cv.itemconfigure(self.group_txt, fill=UI["ink"] if name == "group" else UI["muted"])
         cv.itemconfigure(self.skin_txt, fill=UI["ink"] if name == "skin" else UI["muted"])
         if self.logbtn_txt is not None:
             cv.itemconfigure(self.logbtn_txt, fill=UI["ink"] if name == "logbtn" else UI["muted"])
@@ -7003,7 +7297,7 @@ class CompanionWindow(_MainWindow):
             self.toggle_aram_option(name[4:])
         else:
             {"zh": self.toggle_zh, "acc": self.toggle_accept, "hx": self.toggle_aram, "more": self.toggle_aram_menu,
-             "egg": self.open_egg, "skin": self.switch_skin, "logbtn": self.toggle_console}[name]()
+             "egg": self.open_egg, "group": self.open_group, "skin": self.switch_skin, "logbtn": self.toggle_console}[name]()
 
     # --- 吉祥物和气泡 ---
     def _egg_say(self, msg, seconds, bad=False):
@@ -7014,6 +7308,11 @@ class CompanionWindow(_MainWindow):
 
     def _notice(self, msg, seconds):
         self._say(msg, seconds)
+
+    def _look(self):
+        """「微信交流群」面板在这套皮肤里的颜色和大小：奶油底、棕色字，图外面一圈棕色的边"""
+        return {"bg": UI["bg"], "title": UI["ink"], "muted": UI["muted"], "hover": UI["ink"], "bad": UI["bad"],
+                "box": "#FFFFFF", "edge": UI["ink"], "edge_w": max(1, int(round(2 * self.s))), "u": self.s}
 
     def _say(self, msg, seconds):
         """让吉祥物的气泡说一句临时的话；到点后换回平时那句"""
@@ -7292,7 +7591,7 @@ class CompanionWindow(_MainWindow):
 
 
 # 经典皮肤：v1.14.0 及以前的主窗口，原样留着——深蓝底、金色字、勾选框，提醒的话写在「简中汉化」下面那一行。
-# 和那时候比只多了右上角的「换皮肤」，窗口一打开的大小改成和警帽猫一样（多出来的高度给日志），照旧能拉大
+# 和那时候比只多了右上角的「换皮肤」和「彩蛋功能」右边的「微信交流群」，窗口一打开的大小改成和警帽猫一样（多出来的高度给日志），照旧能拉大
 CLASSIC_MIN_H = 495             # 这套皮肤的窗口最矮这么高（96 DPI 下的像素）：再矮日志就只剩一两行
 
 
@@ -7433,6 +7732,11 @@ class ClassicWindow(_MainWindow):
         egg.pack(fill="x", pady=(self._p(12), 0))
         self.egg_lbl = tk.Label(egg, text="彩蛋功能", bg=HEX["bg"], fg=HEX["muted"], font=(UI_FONT, 9), cursor="hand2")
         self.egg_lbl.pack(side="left")
+        self.group_lbl = tk.Label(egg, text="微信交流群", bg=HEX["bg"], fg=HEX["muted"], font=(UI_FONT, 9), cursor="hand2")
+        self.group_lbl.pack(side="left", padx=(self._p(14), 0))
+        self.group_lbl.bind("<Button-1>", lambda e: self.open_group())
+        self.group_lbl.bind("<Enter>", lambda e: self.group_lbl.config(fg=HEX["gold"]))
+        self.group_lbl.bind("<Leave>", lambda e: self.group_lbl.config(fg=HEX["muted"]))
         # 点了以后的回话就写在这一行右边（正在打开 / 开了 / 为什么打不开），几秒后自己消失
         self.egg_msg = tk.Label(egg, text="", bg=HEX["bg"], fg=HEX["muted"], font=(UI_FONT, 9), anchor="w")
         self.egg_msg.pack(side="left", padx=(self._p(10), 0))
@@ -7510,6 +7814,11 @@ class ClassicWindow(_MainWindow):
 
     def _notice(self, msg, seconds):
         self.hint_override = (msg.replace("\n", "，"), time.time() + seconds)      # 这套皮肤里写在「简中汉化」下面那一行
+
+    def _look(self):
+        """「微信交流群」面板在这套皮肤里的颜色和大小：深蓝底、金色标题，图外面一圈细金边"""
+        return {"bg": HEX["bg"], "title": HEX["gold"], "muted": HEX["muted"], "hover": HEX["gold"], "bad": HEX["bad"],
+                "box": HEX["btn"], "edge": HEX["gold"], "edge_w": 1, "u": self.px}
 
     def _refresh_egg(self):
         msg, until, bad = self.egg_note
@@ -7753,6 +8062,7 @@ def run_with_window(companion, keeper: LocaleKeeper) -> int:
         return 0
     worker.start()
     threading.Thread(target=resume_avatar_wall, args=(companion,), daemon=True).start()
+    GROUP_QR.refresh()                          # 微信交流群的二维码：每次启动从官网取最新的那张
     corner = "右上角" if win.SKIN == "classic" else "右下角"
     logger.info(f"窗口已打开。黑色命令行窗口已隐藏，点窗口{corner}「完整日志」可以再显示。" if console_is_ours()
                 else "窗口已打开。")

@@ -10,3 +10,6 @@ companion_config.json
 companion_config.json.tmp
 companion.log
 dump/
+
+# 微信交流群的二维码（每次启动从官网取的）
+wechat_qr*
