@@ -52,7 +52,7 @@ jobs:
         run: python -c "import http.client, inspect; assert '_create_connection' in inspect.getsource(http.client.HTTPConnection.connect)"
 
       - name: 打包 exe
-        run: python -m PyInstaller --onefile --console --clean --name Tuoz1Companion --icon tuoz1.ico --add-data "tuoz1.ico;." --add-data "assets/ocr/ch_PP-OCRv4_rec_infer.onnx;assets/ocr" --add-data "avatar_wall/web;web" --collect-binaries onnxruntime tuoz1_companion.py
+        run: python -m PyInstaller --onefile --console --clean --name Tuoz1Companion --icon tuoz1.ico --add-data "tuoz1.ico;." --add-data "assets/ocr/ch_PP-OCRv4_rec_infer.onnx;assets/ocr" --add-data "avatar_wall/web;web" --add-data "assets/ui;assets/ui" --collect-binaries onnxruntime tuoz1_companion.py
 
       - name: 自检 exe 能启动
         run: dist\Tuoz1Companion.exe --help

@@ -33,7 +33,10 @@ pip install numpy onnxruntime
 
 ## 窗口、英雄联盟启动和简中汉化（v1.7.0）
 
-连上机器人以后会打开一个小窗口，黑色命令行窗口自动藏起来（点窗口右上角「完整日志」再显示，再点收起）。关掉小窗口就是退出插件。
+连上机器人以后会打开一个小窗口，黑色命令行窗口自动藏起来（点窗口右下角「完整日志」再显示，再点收起）。关掉小窗口就是退出插件。
+
+v1.15.0 起小窗口换了样子：奶油色的底、一只戴警帽的白猫，下面说的「勾上 / 取消勾选」现在是拨右边的开关；
+插件要提醒你的话（启动结果、海克斯助手怎么用）写在猫旁边的气泡里。功能和以前一样。
 
 - **英雄联盟，启动！**：直接打开英雄联盟，不用再去点 Riot 客户端。客户端已经开着时变成「切到游戏大厅」，对局中显示「对局中」。
 - **简中汉化（文字 + 语音）**：勾上以后，游戏的文字和语音换成简体中文。原理是把 Riot 的语言设置
@@ -75,7 +78,7 @@ pip install numpy onnxruntime
   在 `companion_config.json` 里加一行 `"direct_history": false`。想知道自己电脑上两种查法各用几秒：
   开着客户端运行 `Tuoz1Companion.exe --history-test`，结果在 `companion.log` 里。
 
-- **彩蛋功能：头像墙**（v1.11.0）：勾选框下面有一行小字「彩蛋功能」，点一下，在另一个窗口里打开头像墙
+- **彩蛋功能：头像墙**（v1.11.0）：窗口最下面有一行小字「彩蛋功能」，点一下，在另一个窗口里打开头像墙
   （用的是电脑自带的 Edge，没有就用 Chrome；两个都没有就打不开）。
   - 从客户端自带的五千多个头像里挑一个，点一下就换上。可以按名字或编号搜，按系列、年份筛，有收藏和最近用过。
   - 你有的头像，连账号头像一起换。你没有的头像，只改聊天资料里显示的那个：按参考的那个工具的说法，只有好友在好友列表和
@@ -163,6 +166,8 @@ python tuoz1_companion.py -v               # 详细日志
 - 认字用的是 PaddleOCR 的 PP-OCRv4 模型（Apache-2.0），模型文件在 `assets/ocr/`，用 onnxruntime 运行。
 - 头像墙换头像的做法参考了 [VeryVeryCoolName/league-profile-tool](https://github.com/VeryVeryCoolName/league-profile-tool)（MIT）。
 - 直连战绩服务器的做法参考了 [League Akari](https://github.com/LeagueAkari/LeagueAkari)（MIT）。
+- 主窗口的吉祥物（戴警帽的白猫）是机器人主人自己画的；标题和启动按钮上的字是[站酷快乐体](https://fonts.google.com/specimen/ZCOOL+KuaiLe)（SIL OFL 1.1），
+  已经做成图片放在 `assets/ui/`，插件里不带字体文件。
 - 简中汉化「语言一被改回去就马上改回来」的思路参考了 [ChenglongMa/LOLauncher](https://github.com/ChenglongMa/LOLauncher)（GPL-3.0；只参考了做法，代码是自己写的）。
 
 ## 自己打包
