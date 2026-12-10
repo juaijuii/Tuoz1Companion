@@ -6514,6 +6514,25 @@ class _MainWindow:
             pass
         return 0, 0, self.root.winfo_screenwidth(), self.root.winfo_screenheight()
 
+    def _pick_scale(self):
+        """窗口多大：两套皮肤一样大，都按警帽猫的版面算（宽 UI_W，高是从吉祥物到最下面一行小字加起来）。
+        警帽猫的图片只备了固定几种缩放：挑不超过屏幕缩放、窗口又放得进屏幕的最大一种（超过 2 倍的屏幕拿小一号的图整数放大）"""
+        _, top, _, bottom = self._work_rect()
+        self.avail = bottom - top - int(44 * self.px)   # 屏幕去掉任务栏，再去掉标题栏和窗口边框
+        self.rows = 3 if self.aram is not None else 2   # 设置框里几行：简中汉化、自动接受、（海克斯助手）
+        self.card_h = 72 + UI_ROW * (self.rows - 1)
+        self.y_btn = UI_CARD_Y + self.card_h + 10
+        self.y_log = self.y_btn + UI_BTN_H + 8
+        self.y_foot = self.y_log + UI_LOG_H
+        self.base_h = self.y_foot + UI_FOOT_H
+        best = (1.0, 1)
+        for zoom in (1, 2):
+            for base in UI_SCALES:
+                if base * zoom <= self.px + 0.01 and self.base_h * base * zoom <= self.avail and base * zoom > best[0] * best[1]:
+                    best = (base, zoom)
+        self.img_scale, self.img_zoom = best
+        self.s = best[0] * best[1]
+
     def _keep_on_screen(self):
         """换完皮肤窗口可能变高了：下沿伸到屏幕外面的话，整个窗口往上挪到刚好放得下（左右不动）"""
         root = self.root
@@ -6573,7 +6592,7 @@ class _MainWindow:
 
     # --- 换皮肤 ---
     # 过程：点「换皮肤」→ 等这一下点击处理完 → 旧界面的定时器全部取消、界面拆掉 → 在同一个窗口里画另一套：
-    # 窗口左上角不动，高度一步变成新皮肤的高度（下沿伸出屏幕就整个往上挪），标题栏跟着换颜色，
+    # 窗口左上角不动、大小也不动（两套一样大；经典被拉大过就回到原来的大小，下沿伸出屏幕就整个往上挪），标题栏跟着换颜色，
     # 已经显示的日志原样带过去，展开着的细项收起来 → 新皮肤说一句「换好了，怎么换回去」。没有渐变（Tk 做不了整窗淡入淡出），
     # 整个过程一两百毫秒。另一套画不出来（比如警帽猫的图片没带上）就把原来那套重新画回来，并在日志里说明
     def switch_skin(self):
@@ -6699,25 +6718,7 @@ class CompanionWindow(_MainWindow):
         self._build()
         self._title_bar()
 
-    # --- 尺寸和图片 ---
-    def _pick_scale(self):
-        """图片只备了固定几种缩放：挑不超过屏幕缩放、窗口又放得进屏幕的最大一种（超过 2 倍的屏幕拿小一号的图整数放大）"""
-        _, top, _, bottom = self._work_rect()
-        self.avail = bottom - top - int(44 * self.px)   # 屏幕去掉任务栏，再去掉标题栏和窗口边框
-        self.rows = 3 if self.aram is not None else 2   # 设置框里几行：简中汉化、自动接受、（海克斯助手）
-        self.card_h = 72 + UI_ROW * (self.rows - 1)
-        self.y_btn = UI_CARD_Y + self.card_h + 10
-        self.y_log = self.y_btn + UI_BTN_H + 8
-        self.y_foot = self.y_log + UI_LOG_H
-        self.base_h = self.y_foot + UI_FOOT_H
-        best = (1.0, 1)
-        for zoom in (1, 2):
-            for base in UI_SCALES:
-                if base * zoom <= self.px + 0.01 and self.base_h * base * zoom <= self.avail and base * zoom > best[0] * best[1]:
-                    best = (base, zoom)
-        self.img_scale, self.img_zoom = best
-        self.s = best[0] * best[1]
-
+    # --- 图片 ---
     def _load_images(self):
         folder = Path(getattr(sys, "_MEIPASS", "") or Path(__file__).resolve().parent) / "assets" / "ui" / str(int(self.img_scale * 100))
         self.img = {}
@@ -7291,7 +7292,7 @@ class CompanionWindow(_MainWindow):
 
 
 # 经典皮肤：v1.14.0 及以前的主窗口，原样留着——深蓝底、金色字、勾选框，提醒的话写在「简中汉化」下面那一行。
-# 和那时候比只多了右上角的「换皮肤」
+# 和那时候比只多了右上角的「换皮肤」，窗口一打开的大小改成和警帽猫一样（多出来的高度给日志），照旧能拉大
 CLASSIC_MIN_H = 495             # 这套皮肤的窗口最矮这么高（96 DPI 下的像素）：再矮日志就只剩一两行
 
 
@@ -7302,9 +7303,12 @@ class ClassicWindow(_MainWindow):
         root = self.root
         root.configure(bg=HEX["bg"])
         root.resizable(True, True)
-        self.win_h = int((CLASSIC_MIN_H + 15) * self.px)
-        root.minsize(int(380 * self.px), int(CLASSIC_MIN_H * self.px))
-        root.geometry(f"{int(400 * self.px)}x{self.win_h}")
+        self._pick_scale()
+        min_w, min_h = int(380 * self.px), int(CLASSIC_MIN_H * self.px)
+        width = max(min_w, int(round(UI_W * self.s)))
+        self.win_h = max(min_h, int(round(self.base_h * self.s)))
+        root.minsize(min_w, min_h)
+        root.geometry(f"{width}x{self.win_h}")
         self._build()
         self._dark_title_bar()
 
