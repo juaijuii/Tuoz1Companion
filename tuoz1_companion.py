@@ -52,7 +52,7 @@ import urllib.request
 from pathlib import Path
 
 APP_NAME = "Tuoz1 Companion"
-VERSION = "1.17.0"
+VERSION = "1.17.1"
 PROTOCOL_VERSION = 1
 SERVER_URL = "http://api.tuoz1bot.com:5016"   # 机器人地址写死；--server 只能临时覆盖，不会写进配置
 
@@ -571,6 +571,11 @@ HISTORY_KEEP_SECONDS = 600
 # 客户端对同一个人只认第一次查的局数，之后再要更多局，给回来的还是第一次那些。
 # 这是「让客户端代查」时的局数；直连战绩服务器时（v1.10.0，见下面）查 DIRECT_GAMES 局
 HISTORY_GAMES = 10
+# 自己的战绩列表一次要多少局。必须和客户端自己的「生涯 → 对局记录」要的一样多（20 局）：上面说的「只认第一次查的局数」
+# 对自己也一样——v1.17.0 及以前插件只要最新的 1 局，而且一开就问、打完又抢在页面前面问，
+# 结果客户端的对局记录页也只剩 1 局（2026-12-13 有玩家反馈「开着插件看不到对局记录，只显示一局」）
+OWN_HISTORY_GAMES = 20
+OWN_HISTORY_KEEP_SECONDS = 30   # 刚问过的先用着，这么久以内不再问客户端（20 局比 1 局慢，对局刚结束时每 5 秒就会来要一次）
 
 # ----------------------------------------------------------------------------
 # 直连 Riot 的战绩服务器查别人的战绩
@@ -684,7 +689,10 @@ class LCU:
         return game_id if isinstance(game_id, int) and game_id > 0 else None
 
     def current_summoner(self) -> dict:
-        return self.get("/lol-summoner/v1/current-summoner") or {}
+        me = self.get("/lol-summoner/v1/current-summoner") or {}
+        if me.get("puuid"):
+            self._my_puuid = str(me["puuid"])          # 记下自己是谁：查到自己头上时局数要按 OWN_HISTORY_GAMES 来
+        return me
 
     def summoner_by_puuid(self, puuid: str) -> dict:
         return self.get(f"/lol-summoner/v2/summoners/puuid/{puuid}", timeout=10) or {}
@@ -694,10 +702,23 @@ class LCU:
         return {str(c["id"]): c["alias"] for c in data if isinstance(c, dict) and c.get("id", -1) > 0 and c.get("alias")}
 
     def latest_match_summary(self) -> tuple[dict | None, str]:
-        hist = self.get("/lol-match-history/v1/products/lol/current-summoner/matches?begIndex=0&endIndex=0") or {}
+        """自己战绩列表里最新的一局，和所在的服。只用得着最新一局，但要和客户端自己一样要 OWN_HISTORY_GAMES 局（原因见那里）"""
+        hit = self.__dict__.get("_own_latest")
+        if hit and time.time() - hit[0] < OWN_HISTORY_KEEP_SECONDS:
+            return hit[1]
+        hist = self.get("/lol-match-history/v1/products/lol/current-summoner/matches"
+                        f"?begIndex=0&endIndex={OWN_HISTORY_GAMES - 1}", timeout=20) or {}
         games = ((hist.get("games") or {}).get("games")) or []
         platform = hist.get("platformId") or ""
-        return (games[0] if games else None), platform
+        if platform:
+            self._platform = platform
+        answer = ((games[0] if games else None), platform)
+        self._own_latest = (time.time(), answer)
+        return answer
+
+    def platform_id(self) -> str:
+        """这个客户端登录的服（比如 OC1）。问过战绩列表就记着，不为了它再问一次——开局读条时客户端正忙"""
+        return self.__dict__.get("_platform") or self.latest_match_summary()[1]
 
     def match_history(self, puuid: str, count: int = HISTORY_GAMES) -> list[dict]:
         """任意玩家（puuid）最近的对局，最新的在前。先直连战绩服务器（给 DIRECT_GAMES 局，每局带着全部十个人）；
@@ -717,8 +738,10 @@ class LCU:
                 return hit[1]
             games = self.sgp_history(puuid, max(count, DIRECT_GAMES))       # 先直连战绩服务器（快）；走不通再让客户端代查
             if games is None:
+                # 查到自己头上时要 OWN_HISTORY_GAMES 局：少了的话客户端里自己的对局记录页也跟着变少
+                want = max(count, OWN_HISTORY_GAMES) if puuid == self.__dict__.get("_my_puuid") else count
                 with _HISTORY_SLOTS:
-                    data = self.get(f"/lol-match-history/v1/products/lol/{puuid}/matches?begIndex=0&endIndex={count - 1}",
+                    data = self.get(f"/lol-match-history/v1/products/lol/{puuid}/matches?begIndex=0&endIndex={want - 1}",
                                     timeout=HISTORY_TIMEOUT) or {}
                 games = ((data.get("games") or {}).get("games")) or []
             cache[(puuid, count)] = (time.time(), games)
@@ -1012,6 +1035,12 @@ def fetch_release_from_bot(bot) -> dict | None:
     if not verify_signed(release_message(version, size, sha256), sig):
         raise RuntimeError("机器人给的更新清单签名不对")
     return {"version": version, "size": size, "sha256": sha256, "sig": sig, "url": bot.server + path}
+
+
+def _timed_out(e: Exception) -> bool:
+    """这次联网失败是不是因为等太久（而不是连不上）"""
+    kinds = (socket.timeout, TimeoutError)
+    return isinstance(e, kinds) or isinstance(getattr(e, "reason", None), kinds)
 
 
 def _why(e: Exception) -> str:
@@ -1844,7 +1873,7 @@ class Companion:
             hidden = sum(1 for p in players if not p["game_name"])
             logger.info(f"对局共 {len(players)} 人" + (f"，{hidden} 人查不到名字" if hidden else "") + "，已交给机器人对黑名单")
             try:
-                _, platform = self.lcu.latest_match_summary()
+                platform = self.lcu.platform_id()
             except Exception:
                 platform = ""
             payload = {
@@ -2061,6 +2090,11 @@ class Companion:
             summary, platform = self.lcu.latest_match_summary()
         except HttpError as e:
             logger.debug(f"战绩列表暂不可用 ({e.status})")
+            return
+        except Exception as e:
+            if not _timed_out(e):
+                raise
+            logger.debug("战绩列表这次没等到（客户端忙），下次再问")     # 只是慢，不是客户端关了：别当成断开
             return
         if not summary:
             return
@@ -4074,7 +4108,8 @@ def history_test() -> int:
         return 2
     lcu = LCU(*found)
     me = str(lcu.current_summoner().get("puuid") or "")
-    own = lcu.get("/lol-match-history/v1/products/lol/current-summoner/matches?begIndex=0&endIndex=9", timeout=HISTORY_TIMEOUT) or {}
+    own = lcu.get(f"/lol-match-history/v1/products/lol/current-summoner/matches?begIndex=0&endIndex={OWN_HISTORY_GAMES - 1}",
+                  timeout=HISTORY_TIMEOUT) or {}
     people: list = []
     for g in ((own.get("games") or {}).get("games")) or []:
         try:
