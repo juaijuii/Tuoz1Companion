@@ -2962,7 +2962,119 @@ def set_write_denied(path: Path, deny: bool) -> bool:
         return False
 
 
-def write_game_locale(locale: str, path: Path | None = None, pin: bool = False, unlist: str = "") -> set:
+# 「禁止写入」的代价：Riot 客户端别的东西也存不进这个文件，其中要紧的是 dependencies 那一段——
+# 游戏要的运行库（DirectX、VC++ 运行库…）装好以后记在这里。Riot 哪天多要一个运行库，它每次启动都装一遍、
+# 装完记不进去（日志里是 DependencyUpdate → UpToDate → Failed saving product settings: Error code 5），
+# 下次启动又当没装：按钮先显示 Update，点了等十几秒才变成 Play（作者电脑上手动锁了三个月的那份就是这样）。
+# 所以锁着的时候插件替它记：Riot 客户端自己说「没有要更新的」、游戏也已经开起来了，就把它要的运行库照它的写法记成装好了
+_DEPS_BLOCK_RE = re.compile(r'^dependencies:[ \t]*(\r?\n)((?:[ \t]+.*\r?\n)*)', re.M)
+_DEP_ID_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9 _.+()-]*$')      # 名字里有别的符号的不碰（怕写出来的不是合法的 yaml）
+_DEP_HASH_RE = re.compile(r'^[0-9A-Fa-f]{16,}$')
+_DEP_VERSION_RE = re.compile(r'^[0-9A-Za-z._-]+$')
+DEPS_CHECK_SECONDS = 30         # 锁着的时候隔这么久问一次 Riot 客户端；连着两次都是「装好了、没记上」才写
+DEPS_RETRY_SECONDS = 600        # 想记但文件的权限去不掉（不是管理员身份）时，隔这么久再试
+
+
+def _dependency_entries(block: str) -> list | None:
+    """dependencies 那一段切成一条条：[[名字, [这一条的几行]], …]。认不出来的写法返回 None"""
+    entries, base = [], None
+    for ln in block.splitlines(keepends=True):
+        indent = len(ln) - len(ln.lstrip(" \t"))
+        if not ln.strip():
+            return None
+        if base is None or indent == base:
+            base = indent
+            entries.append([ln.strip().partition(":")[0].strip().strip('"'), [ln]])
+        elif indent > base:
+            entries[-1][1].append(ln)
+        else:
+            return None
+    return entries or None
+
+
+def recorded_dependencies(raw: str) -> dict | None:
+    """设置文件里记着的运行库：{名字: {"hash": …, "phase": …, "version": …}}。没有这一段 / 认不出来是 None"""
+    m = _DEPS_BLOCK_RE.search(raw)
+    entries = _dependency_entries(m.group(2)) if m else None
+    if entries is None:
+        return None
+    out = {}
+    for name, lines in entries:
+        out[name] = {k.strip(): v.strip().strip('"') for k, _, v in (ln.strip().partition(":") for ln in lines[1:])}
+    return out
+
+
+def missing_dependencies(raw: str, required: list) -> list:
+    """required（Riot 客户端说这个游戏要的运行库）里，设置文件还没记成「装好了」的那几个：[{"id","hash","version"}]。
+    没有安装包的（vanguard：hash 是空的）不算；名字、版本里有怪字符的也不算"""
+    have = recorded_dependencies(raw)
+    if have is None:
+        return []
+    out = []
+    for dep in required or []:
+        if not isinstance(dep, dict):
+            continue
+        name, digest, version = str(dep.get("id") or ""), str(dep.get("hash") or ""), str(dep.get("version") or "")
+        if not (_DEP_ID_RE.match(name) and _DEP_HASH_RE.match(digest) and _DEP_VERSION_RE.match(version)):
+            continue
+        rec = have.get(name) or {}
+        if rec.get("phase") == "Succeeded" and rec.get("version") == version:
+            continue            # 同一个版本已经记着装好了：Riot 客户端认这个（安装包的 hash 变了它也不重装）
+        out.append({"id": name, "hash": digest, "version": version})
+    return out
+
+
+def _record_dependencies(raw: str, required: list) -> str:
+    """把 required 里还没记上的运行库记成装好了，写法照 Riot 客户端自己的（名字一行，下面 hash / phase / version 各一行，
+    按名字排着放）。其余原样保留；没有 dependencies 这一段或者认不出来就不动"""
+    missing = missing_dependencies(raw, required)
+    m = _DEPS_BLOCK_RE.search(raw)
+    entries = _dependency_entries(m.group(2)) if m else None
+    if not missing or entries is None:
+        return raw
+    eol = m.group(1)
+    first = entries[0][1][0]
+    pad = first[:len(first) - len(first.lstrip(" \t"))]
+    inner = next((ln[:len(ln) - len(ln.lstrip(" \t"))] for _, lines in entries for ln in lines[1:]), pad * 2)
+    for dep in missing:
+        lines = [f'{pad}{dep["id"]}:{eol}', f'{inner}hash: "{dep["hash"]}"{eol}',
+                 f'{inner}phase: "Succeeded"{eol}', f'{inner}version: "{dep["version"]}"{eol}']
+        entries = [e for e in entries if e[0] != dep["id"]]
+        at = next((i for i, e in enumerate(entries) if e[0] > dep["id"]), len(entries))
+        entries.insert(at, [dep["id"], lines])
+    return raw[:m.start(2)] + "".join(ln for _, lines in entries for ln in lines) + raw[m.end(2):]
+
+
+def riot_client_api():
+    """Riot 客户端（启动器，不是英雄联盟的大厅）在这台电脑上的接口，和大厅那个一样用。它没开是 None"""
+    base = os.environ.get("LOCALAPPDATA")
+    found = parse_lockfile(Path(base) / "Riot Games" / "Riot Client" / "Config" / "lockfile") if base else None
+    return LCU(*found) if found else None
+
+
+def installed_dependencies(product: str, raw: str) -> list:
+    """Riot 客户端这次已经装好、设置文件 raw 里却没记上的运行库（可以替它记了）；说不准的时候是空的。
+    三样都对才算：① 它要的运行库里有文件没记上的；② 它自己说这个游戏没有要更新的（缺运行库时这里是「有更新」）；
+    ③ 这个游戏现在开着——运行库不齐 Riot 客户端不让开，开得起来就是这次已经装齐了。
+    只看 ② 不够：Riot 客户端刚启动的头几秒、连不上网的时候，它还没对过运行库，也说「没有要更新的」"""
+    api = riot_client_api()
+    if api is None:
+        return []
+    meta = api.get(f"/product-metadata/v2/products/{product}/patchlines/live", timeout=4) or {}
+    missing = missing_dependencies(raw, meta.get("dependencies") if isinstance(meta, dict) else None)
+    if not missing:
+        return []
+    status = api.get(f"/product-integration-deps/v1/app-update/statuses/products/{product}/patchlines/live", timeout=4) or {}
+    if status.get("updateAvailable") is not False or status.get("updateRequired") is not False:
+        return []
+    sessions = api.get("/product-session/v1/external-sessions", timeout=4) or {}
+    if not any(isinstance(s, dict) and s.get("productId") == product for s in sessions.values()):
+        return []
+    return missing
+
+
+def write_game_locale(locale: str, path: Path | None = None, pin: bool = False, unlist: str = "",
+                      deps: list | None = None) -> set:
     """把 settings 下面的 locale 改成 locale。只改要改的那几行，其余原样保留；第一次改之前备份一份。
     pin=True（开着汉化时）：再把 locale 加进认可的语言名单，把文件设成只读，并加上「禁止写入」的权限——
     这个区服的名单里没有 zh_CN，不这样的话 Riot 客户端每次启动都把语言改回去、把语言包换回去，
@@ -2970,7 +3082,9 @@ def write_game_locale(locale: str, path: Path | None = None, pin: bool = False, 
     只设只读不够：Riot 客户端会自己把只读去掉再把文件整个换掉（v1.9.7 ~ v1.17.2 只做到只读，
     云顶上实测每次启动都被换掉；英雄联盟在作者电脑上一直没事，是因为那份文件早就手动勾过「拒绝写入」）。
     pin=False：文件恢复成可写，「禁止写入」也去掉。unlist：顺便把这个语言从名单里拿掉（只拿我们自己加进去的）。
-    返回做了哪几样：{"locale", "listed", "readonly", "writable", "locked", "unlocked", "lock_failed"}，什么都没动是空的"""
+    deps（只在 pin 时用）：Riot 客户端这次装好、因为文件锁着没记上的运行库，替它记进去（见 installed_dependencies）。
+    返回做了哪几样：{"locale", "listed", "readonly", "writable", "locked", "unlocked", "lock_failed", "deps", "deps_failed"}，
+    什么都没动是空的"""
     path = path or lol_settings_path()
     raw = path.read_bytes().decode("utf-8")
     new, n = _LOCALE_RE.subn(lambda m: f'{m.group(1)}"{locale}"', raw, count=1)
@@ -2983,6 +3097,11 @@ def write_game_locale(locale: str, path: Path | None = None, pin: bool = False, 
     if listed != new:
         did.add("listed")
         new = listed
+    plain = new                      # 不算补记运行库时要写成什么样
+    if pin and deps:
+        new = _record_dependencies(new, deps)
+        if new != plain:
+            did.add("deps")
     denied = write_denied(path)
     writable = bool(os.stat(path).st_mode & 0o200)
     if denied and (new != raw or writable == pin or not pin):
@@ -2991,6 +3110,10 @@ def write_game_locale(locale: str, path: Path | None = None, pin: bool = False, 
             denied = False
             if not pin:
                 did.add("unlocked")
+        elif "deps" in did and plain == raw and writable != pin:
+            # 只是想补记运行库、权限又去不掉：语言本身没问题，不当成出错，这次不记
+            did = {"deps_failed"}
+            new = raw
         elif new != raw or writable == pin:
             raise PermissionError("语言设置文件被设成了「禁止写入」，插件去不掉（用管理员身份打开插件再试）")
     if new != raw:
@@ -3133,7 +3256,8 @@ LOCALE_FLIP_LIMIT = 12          # 一分钟里被改回去这么多次，说明�
 class LocaleKeeper:
     """汉化开着的时候让游戏语言保持 zh_CN。两种做法，配置文件里的 "zh_locale_mode" 选：
     - 固定（默认，"pin"）：把 zh_CN 加进认可的语言名单、设置文件设成只读并加上「禁止写入」的权限（见 write_game_locale 的 pin）。
-      Riot 客户端每次启动都想把语言改回去，这样它改不动。代价是它别的设置也存不进这个文件。
+      Riot 客户端每次启动都想把语言改回去，这样它改不动。代价是它别的设置也存不进这个文件；
+      其中要紧的是「运行库装好了」的记录，插件替它记（见 installed_dependencies），不然每次启动都要先点一次 Update。
       权限加不上的电脑（插件不是管理员身份）退回到只读 + 被改就马上改回来，抢得太凶就歇一分钟。
     - 监视（"watch"）：文件不设只读，盯着它所在的文件夹，Riot 客户端一把语言改回去就马上改回来（几十毫秒）。
       LOLauncher（https://github.com/ChenglongMa/LOLauncher）就是这个思路；有的电脑上「固定」不管用、每次开游戏都要更新，换这个试。
@@ -3155,6 +3279,9 @@ class LocaleKeeper:
         self._tft_changed = False
         self._tft_error = ""
         self._lock_warned: set = set()  # 「禁止写入加不上」每份文件只说一次（之后每 10 分钟、每次被改回去都会再试，不再说）
+        self._deps_next: dict = {}      # 补记运行库：每份文件下次什么时候再问 Riot 客户端
+        self._deps_seen: dict = {}      # 上一次问到的「装好了、没记上」的那几个；连着两次一样才写
+        self._deps_warned: set = set()
         self._lock = threading.Lock()
         threading.Thread(target=self._loop, args=(lol_settings_path,), daemon=True, name="locale").start()
         threading.Thread(target=self._loop, args=(tft_settings_path,), daemon=True, name="locale-tft").start()
@@ -3228,6 +3355,37 @@ class LocaleKeeper:
             logger.warning(f"简中汉化：一分钟里语言被改回去 {LOCALE_FLIP_LIMIT} 次以上，是在和 Riot 客户端来回抢，先歇一分钟。"
                            "用管理员身份打开插件，让它把语言设置文件固定住，就不会这样了")
 
+    def _deps_to_record(self, key: str, product: str, path: Path) -> list:
+        """这份设置文件锁着的时候，Riot 客户端装好却记不进去的运行库（见 installed_dependencies）。
+        每 30 秒问一次，连着两次问到的都一样才交出去写：只凭一次怕正好撞上 Riot 客户端自己还没对完的那一刻"""
+        now = time.time()
+        if now < self._deps_next.get(key, 0.0):
+            return []
+        self._deps_next[key] = now + DEPS_CHECK_SECONDS
+        try:
+            found = installed_dependencies(product, path.read_bytes().decode("utf-8"))
+        except Exception as e:
+            logger.debug(f"问 Riot 客户端运行库的情况失败: {e}")
+            found = []
+        names = tuple(d["id"] for d in found)
+        if not names or self._deps_seen.get(key) != names:
+            self._deps_seen[key] = names
+            return []
+        return found
+
+    def _deps_done(self, key: str, game: str, did: set, deps: list) -> None:
+        names = "、".join(d["id"] for d in deps)
+        if "deps" in did:
+            self._deps_seen.pop(key, None)
+            logger.info(f"简中汉化（{game}）：Riot 客户端这次装好的运行库（{names}）它自己记不进锁着的设置文件，插件替它记上了，"
+                        "下次启动不会再先让你点一次 Update")
+        elif "deps_failed" in did:
+            self._deps_next[key] = time.time() + DEPS_RETRY_SECONDS
+            if key not in self._deps_warned:
+                self._deps_warned.add(key)
+                logger.warning(f"简中汉化（{game}）：Riot 客户端装好的运行库（{names}）记不进设置文件（文件禁止写入，插件又去不掉这个权限），"
+                               "所以每次启动都要先点一次 Update。用管理员身份打开一次插件，它会把记录补上")
+
     def _apply_tft(self) -> None:
         """云顶之弈那份语言设置也保持 zh_CN，做法和英雄联盟那份一样（固定或监视）。没装云顶就什么都不做。
         汉化早就开着、云顶是后来才装上的也要管，所以原来的语言在第一次改的时候记，不是在勾选的时候记"""
@@ -3248,7 +3406,9 @@ class LocaleKeeper:
             if cur != ZH_LOCALE and not self.config.get("tft_locale_before"):
                 self.config["tft_locale_before"] = cur       # 关掉汉化时还原成它
                 save_config(self.config)
-            did = write_game_locale(ZH_LOCALE, path, pin=not watch)
+            deps = self._deps_to_record("tft", "teamfighttactics", path) if before["locked"] and not watch else []
+            did = write_game_locale(ZH_LOCALE, path, pin=not watch, deps=deps)
+            self._deps_done("tft", "云顶之弈", did, deps)
             if "listed" in did and not self.config.get("tft_locale_listed"):
                 self.config["tft_locale_listed"] = True
                 save_config(self.config)
@@ -3260,7 +3420,7 @@ class LocaleKeeper:
                 if "locale" in did:
                     self._note_flip()
             else:
-                if "locked" in did:
+                if "locked" in did and "deps" not in did:
                     logger.info("简中汉化（云顶之弈）：语言设置已经固定住（设成只读并禁止写入），Riot 客户端改不回去，简体中文的语言包下一次就够了")
                 if "lock_failed" in did and "tft" not in self._lock_warned:
                     self._lock_warned.add("tft")
@@ -3293,7 +3453,9 @@ class LocaleKeeper:
                 yes_no = {True: "是", False: "否", None: "读不出来"}
                 logger.info(f"简中汉化：做法={'监视' if watch else '固定'}，游戏语言={cur}，设置文件只读={yes_no[before['readonly']]}，"
                             f"禁止写入={yes_no[before['locked']]}，认可的语言名单里有简体中文={yes_no[before['listed']]}")
-            did = write_game_locale(ZH_LOCALE, pin=not watch)
+            deps = self._deps_to_record("lol", "league_of_legends", lol_settings_path()) if before["locked"] and not watch else []
+            did = write_game_locale(ZH_LOCALE, pin=not watch, deps=deps)
+            self._deps_done("lol", "英雄联盟", did, deps)
             if "listed" in did and not self.config.get("locale_listed"):
                 self.config["locale_listed"] = True          # 关掉汉化时把它从名单里拿掉
                 save_config(self.config)
@@ -3308,7 +3470,7 @@ class LocaleKeeper:
                 if "locale" in did:
                     self._note_flip()
             else:
-                if "locked" in did:
+                if "locked" in did and "deps" not in did:
                     logger.info("简中汉化：已经把语言设置固定住（简体中文加进了游戏认可的语言名单，设置文件设成只读并禁止写入），"
                                 "Riot 客户端启动时不会再把语言改回去，简体中文的语言包也就不用每次重新下载了")
                 if "lock_failed" in did and "lol" not in self._lock_warned:
