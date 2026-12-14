@@ -629,7 +629,15 @@ HISTORY_GAMES = 10
 # 对自己也一样——v1.17.0 及以前插件只要最新的 1 局，而且一开就问、打完又抢在页面前面问，
 # 结果客户端的对局记录页也只剩 1 局（2026-12-13 有玩家反馈「开着插件看不到对局记录，只显示一局」）
 OWN_HISTORY_GAMES = 20
-OWN_HISTORY_KEEP_SECONDS = 30   # 刚问过的先用着，这么久以内不再问客户端（20 局比 1 局慢，对局刚结束时每 5 秒就会来要一次）
+OWN_HISTORY_KEEP_SECONDS = 30   # 刚问过的先用着，这么久以内不再问（对局刚结束时每 5 秒就会来要一次）
+# 客户端把每个人的战绩列表记 5 分钟左右，这期间谁来要都给记着的那份（实测 2026-12-14：先要 5 局，再要 20 局还是那 5 局；
+# 王者榜上两个人打完一局后，战绩服务器已经有了新的一局，客户端给的还是旧的，过了 4 分多钟才换成新的）。
+# 插件以前每隔一会儿就让客户端查一次自己的列表，对局中、刚打完时也查——客户端记着的总是插件上一次查到的那份，
+# 玩家打完点开「生涯 → 对局记录」，最多有 5 分钟看不到刚打完的那局（2026-12-14 有玩家反馈「刚打完的一局没办法显示」）。
+# 所以「最新一局是哪局」改成插件自己去问战绩服务器（直连，不经过客户端，客户端记着的那份不受影响）；
+# 直连走不通才让客户端代查，而且对局中和打完后的 5 分钟里不问——刚打完的这局本来就是按编号单独查的，不靠列表
+OWN_DIRECT_GAMES = 3            # 直连时只要最新几局（只用得着第一局；一局一百多 KB，不多要）
+OWN_LIST_HOLD_SECONDS = 300     # 对局中、打完后这么久以内，不让客户端查自己的战绩列表（等它记着的那份过期）
 
 # ----------------------------------------------------------------------------
 # 直连 Riot 的战绩服务器查别人的战绩
@@ -756,10 +764,21 @@ class LCU:
         return {str(c["id"]): c["alias"] for c in data if isinstance(c, dict) and c.get("id", -1) > 0 and c.get("alias")}
 
     def latest_match_summary(self) -> tuple[dict | None, str]:
-        """自己战绩列表里最新的一局，和所在的服。只用得着最新一局，但要和客户端自己一样要 OWN_HISTORY_GAMES 局（原因见那里）"""
+        """自己战绩列表里最新的一局，和所在的服。先直连战绩服务器；走不通才让客户端代查——
+        那时只用得着最新一局，但要和客户端自己一样要 OWN_HISTORY_GAMES 局（原因见那里）"""
         hit = self.__dict__.get("_own_latest")
         if hit and time.time() - hit[0] < OWN_HISTORY_KEEP_SECONDS:
             return hit[1]
+        me = self.__dict__.get("_my_puuid")
+        games = self.sgp_history(me, OWN_DIRECT_GAMES) if me else None      # 先直连（原因见 OWN_DIRECT_GAMES 上面）
+        if games:
+            platform = str(games[0].get("platformId") or self.__dict__.get("_platform") or "")
+            if platform:
+                self._platform = platform
+            self._own_latest = (time.time(), (games[0], platform))
+            return games[0], platform
+        if time.time() < self.__dict__.get("_own_list_hold", 0.0):
+            return None, self.__dict__.get("_platform") or ""               # 刚打完一局：先不让客户端查，等战绩服务器有了再说
         hist = self.get("/lol-match-history/v1/products/lol/current-summoner/matches"
                         f"?begIndex=0&endIndex={OWN_HISTORY_GAMES - 1}", timeout=20) or {}
         games = ((hist.get("games") or {}).get("games")) or []
@@ -769,6 +788,13 @@ class LCU:
         answer = ((games[0] if games else None), platform)
         self._own_latest = (time.time(), answer)
         return answer
+
+    def hold_own_list(self, seconds: float = OWN_LIST_HOLD_SECONDS) -> None:
+        """对局中、刚打完：接下来这段时间不让客户端查自己的战绩列表（见 OWN_DIRECT_GAMES 上面）。
+        开始的那一下把手里记着的那份也扔掉（那是开局前的）；对局中每一轮都会来续一次，续的时候不扔"""
+        if time.time() >= self.__dict__.get("_own_list_hold", 0.0):
+            self.__dict__.pop("_own_latest", None)
+        self._own_list_hold = time.time() + seconds
 
     def platform_id(self) -> str:
         """这个客户端登录的服（比如 OC1）。问过战绩列表就记着，不为了它再问一次——开局读条时客户端正忙"""
@@ -2565,6 +2591,8 @@ class Companion:
                 time.sleep(5)
                 continue
 
+            if phase in IN_GAME_PHASES:
+                self.lcu.hold_own_list()        # 对局中也不让客户端查自己的战绩列表：它记 5 分钟，快打完时查的那份会盖住新的一局
             if phase in IN_GAME_PHASES and self.current_game_id is None:
                 try:
                     self.current_game_id = self.lcu.current_game_id()
@@ -2601,6 +2629,8 @@ class Companion:
                     self.post_game_deadline = now + POST_GAME_WINDOW_SECONDS
                     self.eog_wait_until = now + EOG_WAIT_SECONDS
                     self.next_history_check = now + POST_GAME_FAST_POLL_SECONDS
+                    self.lcu.hold_own_list()
+                    self.lcu.__dict__.pop("_own_latest", None)      # 打完了：手里那份「最新一局」是开打前的
                 if phase in EOG_PHASES and self.pending_game_ids:
                     self.collect_eog()
                 self.last_phase = phase
