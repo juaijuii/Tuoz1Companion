@@ -52,7 +52,7 @@ import urllib.request
 from pathlib import Path
 
 APP_NAME = "Tuoz1 Companion"
-VERSION = "1.17.2"
+VERSION = "1.17.3"
 PROTOCOL_VERSION = 1
 SERVER_URL = "http://api.tuoz1bot.com:5016"   # 机器人地址写死；--server 只能临时覆盖，不会写进配置
 
@@ -2913,13 +2913,64 @@ def _list_game_locale(raw: str, locale: str, present: bool) -> str:
     return raw[:m.start(1)] + "".join(lines) + raw[m.end(1):]
 
 
+# 「禁止写入」：给 SYSTEM / Administrators / Users 各加一条拒绝（写内容、追加、写扩展属性、改属性），
+# 和在文件「属性 → 安全」里把「写入」勾成拒绝是同一回事。只读属性 Riot 客户端自己就能去掉、接着把文件整个换掉；
+# 加了这条它连只读都去不掉，文件也就换不掉、删不掉（实测 Riot 客户端日志里是 Failed to remove existing product settings file: Error code 5）
+_LOCK_SIDS = ("*S-1-5-18", "*S-1-5-32-544", "*S-1-5-32-545")
+_LOCK_RIGHTS = "(WD,AD,WEA,WA)"
+LOCK_RETRY_SECONDS = 600        # 加不上（插件不是管理员身份、文件又不是这个用户的）时隔这么久再试，不每 3 秒起一次 icacls
+_lock_retry_at: dict = {}       # 文件路径 -> 这之前不再试
+
+
+def write_denied(path: Path) -> bool | None:
+    """这个文件现在是不是「禁止写入」（连属性都不让改）。只是试着以「改属性」的方式打开一下，不动文件。
+    只读属性不影响这样打开，所以能和「只是只读」分开。不是 Windows / 看不出来是 None"""
+    if not IS_WINDOWS:
+        return None
+    try:
+        import ctypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateFileW.restype = ctypes.c_void_p
+        k32.CreateFileW.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
+                                    ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p]
+        k32.CloseHandle.argtypes = [ctypes.c_void_p]
+        # FILE_WRITE_ATTRIBUTES，别人读写删都不拦，OPEN_EXISTING
+        handle = k32.CreateFileW(str(path), 0x100, 0x1 | 0x2 | 0x4, None, 3, 0, None)
+        if handle and handle != ctypes.c_void_p(-1).value:
+            k32.CloseHandle(handle)
+            return False
+        return True if ctypes.get_last_error() == 5 else None
+    except Exception:
+        return None
+
+
+def set_write_denied(path: Path, deny: bool) -> bool:
+    """给文件加上（deny=True）或者去掉「禁止写入」。用系统自带的 icacls；改权限要是文件的所有者或者管理员身份。
+    去掉时这三个组名下的拒绝都去掉，玩家自己手动勾的也算——不去掉就改不了语言"""
+    if not IS_WINDOWS:
+        return False
+    exe = os.path.join(os.environ.get("SystemRoot") or r"C:\Windows", "System32", "icacls.exe")
+    if deny:
+        args = [x for sid in _LOCK_SIDS for x in ("/deny", sid + ":" + _LOCK_RIGHTS)]
+    else:
+        args = ["/remove:d", *_LOCK_SIDS]
+    try:
+        proc = subprocess.run([exe, str(path), *args], capture_output=True, timeout=15, creationflags=0x08000000)
+        return proc.returncode == 0 and write_denied(path) is deny
+    except Exception as e:
+        logger.debug(f"改语言设置文件的权限失败: {e}")
+        return False
+
+
 def write_game_locale(locale: str, path: Path | None = None, pin: bool = False, unlist: str = "") -> set:
     """把 settings 下面的 locale 改成 locale。只改要改的那几行，其余原样保留；第一次改之前备份一份。
-    pin=True（开着汉化时）：再把 locale 加进认可的语言名单，并把文件设成只读——
+    pin=True（开着汉化时）：再把 locale 加进认可的语言名单，把文件设成只读，并加上「禁止写入」的权限——
     这个区服的名单里没有 zh_CN，不这样的话 Riot 客户端每次启动都把语言改回去、把语言包换回去，
-    我们再改回来，下次启动它又得把简体中文的语言包重新下一遍（玩家手动汉化的老办法也是这两步）。
-    pin=False：文件恢复成可写。unlist：顺便把这个语言从名单里拿掉（只拿我们自己加进去的）。
-    返回做了哪几样：{"locale", "listed", "readonly", "writable"}，什么都没动是空的"""
+    我们再改回来，下次启动它又得把简体中文的语言包重新下一遍。
+    只设只读不够：Riot 客户端会自己把只读去掉再把文件整个换掉（v1.9.7 ~ v1.17.2 只做到只读，
+    云顶上实测每次启动都被换掉；英雄联盟在作者电脑上一直没事，是因为那份文件早就手动勾过「拒绝写入」）。
+    pin=False：文件恢复成可写，「禁止写入」也去掉。unlist：顺便把这个语言从名单里拿掉（只拿我们自己加进去的）。
+    返回做了哪几样：{"locale", "listed", "readonly", "writable", "locked", "unlocked", "lock_failed"}，什么都没动是空的"""
     path = path or lol_settings_path()
     raw = path.read_bytes().decode("utf-8")
     new, n = _LOCALE_RE.subn(lambda m: f'{m.group(1)}"{locale}"', raw, count=1)
@@ -2932,6 +2983,16 @@ def write_game_locale(locale: str, path: Path | None = None, pin: bool = False, 
     if listed != new:
         did.add("listed")
         new = listed
+    denied = write_denied(path)
+    writable = bool(os.stat(path).st_mode & 0o200)
+    if denied and (new != raw or writable == pin or not pin):
+        # 要动这个文件（换内容、改只读）或者不该再锁着：先把「禁止写入」去掉，不然自己也改不动
+        if set_write_denied(path, False):
+            denied = False
+            if not pin:
+                did.add("unlocked")
+        elif new != raw or writable == pin:
+            raise PermissionError("语言设置文件被设成了「禁止写入」，插件去不掉（用管理员身份打开插件再试）")
     if new != raw:
         backup = path.with_name(path.name + ".tuoz1.bak")
         if not backup.exists():
@@ -2943,17 +3004,28 @@ def write_game_locale(locale: str, path: Path | None = None, pin: bool = False, 
         tmp = path.with_name(path.name + ".tmp")
         tmp.write_bytes(new.encode("utf-8"))
         os.replace(tmp, path)
-    writable = bool(os.stat(path).st_mode & 0o200)
+        denied = write_denied(path)  # 换上去的是新文件，权限是从文件夹继承来的
+        writable = bool(os.stat(path).st_mode & 0o200)
     if writable == pin:              # 固定时要只读，不固定时要可写
         os.chmod(path, 0o444 if pin else 0o666)
         did.add("readonly" if pin else "writable")
+    if pin and denied is False:
+        key = str(path)
+        if did or time.time() >= _lock_retry_at.get(key, 0.0):       # 文件刚动过就马上试；一直加不上的隔一阵再试
+            if set_write_denied(path, True):
+                _lock_retry_at.pop(key, None)
+                did.add("locked")
+            else:
+                _lock_retry_at[key] = time.time() + LOCK_RETRY_SECONDS
+                did.add("lock_failed")
     return did
 
 
 def locale_file_state(path: Path | None = None) -> dict:
-    """语言设置文件现在什么样：{"locale": 语言, "listed": 名单里有没有简体中文, "readonly": 是不是只读}。读不出来的那一项是 None"""
+    """语言设置文件现在什么样：{"locale": 语言, "listed": 名单里有没有简体中文, "readonly": 是不是只读, "locked": 有没有禁止写入}。
+    读不出来的那一项是 None"""
     path = path or lol_settings_path()
-    state = {"locale": None, "listed": None, "readonly": None}
+    state = {"locale": None, "listed": None, "readonly": None, "locked": None}
     try:
         raw = path.read_bytes().decode("utf-8")
         m = _LOCALE_RE.search(raw)
@@ -2961,6 +3033,7 @@ def locale_file_state(path: Path | None = None) -> dict:
         names = listed_game_locales(raw)
         state["listed"] = None if names is None else ZH_LOCALE in names
         state["readonly"] = not bool(os.stat(path).st_mode & 0o200)
+        state["locked"] = write_denied(path)
     except Exception:
         pass
     return state
@@ -3054,13 +3127,14 @@ def league_client_running() -> bool:
     return "leagueclientux.exe" in out.lower()
 
 
-LOCALE_FLIP_LIMIT = 12          # 监视方式：一分钟里被改回去这么多次，说明在和 Riot 客户端来回抢，先歇一分钟
+LOCALE_FLIP_LIMIT = 12          # 一分钟里被改回去这么多次，说明在和 Riot 客户端来回抢，先歇一分钟
 
 
 class LocaleKeeper:
     """汉化开着的时候让游戏语言保持 zh_CN。两种做法，配置文件里的 "zh_locale_mode" 选：
-    - 固定（默认，"pin"）：把 zh_CN 加进认可的语言名单、设置文件设成只读（见 write_game_locale 的 pin）。
-      Riot 客户端每次启动都想把语言改回去，文件只读它改不动。代价是它别的设置也存不进这个文件。
+    - 固定（默认，"pin"）：把 zh_CN 加进认可的语言名单、设置文件设成只读并加上「禁止写入」的权限（见 write_game_locale 的 pin）。
+      Riot 客户端每次启动都想把语言改回去，这样它改不动。代价是它别的设置也存不进这个文件。
+      权限加不上的电脑（插件不是管理员身份）退回到只读 + 被改就马上改回来，抢得太凶就歇一分钟。
     - 监视（"watch"）：文件不设只读，盯着它所在的文件夹，Riot 客户端一把语言改回去就马上改回来（几十毫秒）。
       LOLauncher（https://github.com/ChenglongMa/LOLauncher）就是这个思路；有的电脑上「固定」不管用、每次开游戏都要更新，换这个试。
     不管哪种，文件夹一有变动就马上看一眼，另外每 3 秒也看一眼。
@@ -3080,6 +3154,7 @@ class LocaleKeeper:
         self._tft_pin_broken = False
         self._tft_changed = False
         self._tft_error = ""
+        self._lock_warned: set = set()  # 「禁止写入加不上」每份文件只说一次（之后每 10 分钟、每次被改回去都会再试，不再说）
         self._lock = threading.Lock()
         threading.Thread(target=self._loop, args=(lol_settings_path,), daemon=True, name="locale").start()
         threading.Thread(target=self._loop, args=(tft_settings_path,), daemon=True, name="locale-tft").start()
@@ -3143,12 +3218,15 @@ class LocaleKeeper:
                     self._apply()
 
     def _note_flip(self) -> None:
-        """监视方式：记一次「语言被改回去、我们又改回来」。英雄联盟和云顶之弈的算在一起"""
+        """记一次「语言被改回去、我们又改回来」。英雄联盟和云顶之弈的算在一起。
+        两种做法都记：固定不住的时候（权限加不上）Riot 客户端一看到 zh_CN 就改回去、我们一看到被改又改回来，
+        实测一秒三四次、停不下来，语言包也跟着每次重下"""
         now = time.time()
         self._flips = [t for t in self._flips if now - t < 60] + [now]
         if len(self._flips) > LOCALE_FLIP_LIMIT:
             self._flips, self._quiet_until = [], now + 60
-            logger.warning(f"简中汉化（监视）：一分钟里语言被改回去 {LOCALE_FLIP_LIMIT} 次以上，像是在和 Riot 客户端来回抢，先歇一分钟")
+            logger.warning(f"简中汉化：一分钟里语言被改回去 {LOCALE_FLIP_LIMIT} 次以上，是在和 Riot 客户端来回抢，先歇一分钟。"
+                           "用管理员身份打开插件，让它把语言设置文件固定住，就不会这样了")
 
     def _apply_tft(self) -> None:
         """云顶之弈那份语言设置也保持 zh_CN，做法和英雄联盟那份一样（固定或监视）。没装云顶就什么都不做。
@@ -3165,8 +3243,8 @@ class LocaleKeeper:
             if not self._tft_reported:
                 self._tft_reported = True
                 yes_no = {True: "是", False: "否", None: "读不出来"}
-                logger.info(f"简中汉化（云顶之弈）：游戏语言={cur}，"
-                            f"设置文件只读={yes_no[before['readonly']]}，认可的语言名单里有简体中文={yes_no[before['listed']]}")
+                logger.info(f"简中汉化（云顶之弈）：游戏语言={cur}，设置文件只读={yes_no[before['readonly']]}，"
+                            f"禁止写入={yes_no[before['locked']]}，认可的语言名单里有简体中文={yes_no[before['listed']]}")
             if cur != ZH_LOCALE and not self.config.get("tft_locale_before"):
                 self.config["tft_locale_before"] = cur       # 关掉汉化时还原成它
                 save_config(self.config)
@@ -3182,10 +3260,17 @@ class LocaleKeeper:
                 if "locale" in did:
                     self._note_flip()
             else:
-                if self._tft_pinned and not self._tft_pin_broken and did & {"locale", "readonly"}:
-                    self._tft_pin_broken = True
-                    logger.warning(f"简中汉化（云顶之弈）：语言设置文件已经设成只读，还是被 Riot 客户端改掉了（语言变成了 {cur}）。"
-                                   "插件已经马上改回来了，以后每次被改都会马上改回来")
+                if "locked" in did:
+                    logger.info("简中汉化（云顶之弈）：语言设置已经固定住（设成只读并禁止写入），Riot 客户端改不回去，简体中文的语言包下一次就够了")
+                if "lock_failed" in did and "tft" not in self._lock_warned:
+                    self._lock_warned.add("tft")
+                    logger.warning("简中汉化（云顶之弈）：没能给语言设置文件加上「禁止写入」（插件不是管理员身份？）。"
+                                   "这样 Riot 客户端每次启动都会把云顶的语言改回去、重新下载语言包；用管理员身份打开一次插件就好")
+                if self._tft_pinned and "locale" in did:
+                    self._note_flip()
+                    if not self._tft_pin_broken:
+                        self._tft_pin_broken = True
+                        logger.warning(f"简中汉化（云顶之弈）：语言设置被 Riot 客户端改掉了（语言变成了 {cur}），插件已经改回来")
                 self._tft_pinned = True
             self._tft_error = ""
         except Exception as e:
@@ -3206,8 +3291,8 @@ class LocaleKeeper:
             if not self._reported:      # 每次运行说一次现在什么样：有人说汉化不对时，看这一行就知道是哪种情况
                 self._reported = True
                 yes_no = {True: "是", False: "否", None: "读不出来"}
-                logger.info(f"简中汉化：做法={'监视' if watch else '固定'}，游戏语言={cur}，"
-                            f"设置文件只读={yes_no[before['readonly']]}，认可的语言名单里有简体中文={yes_no[before['listed']]}")
+                logger.info(f"简中汉化：做法={'监视' if watch else '固定'}，游戏语言={cur}，设置文件只读={yes_no[before['readonly']]}，"
+                            f"禁止写入={yes_no[before['locked']]}，认可的语言名单里有简体中文={yes_no[before['listed']]}")
             did = write_game_locale(ZH_LOCALE, pin=not watch)
             if "listed" in did and not self.config.get("locale_listed"):
                 self.config["locale_listed"] = True          # 关掉汉化时把它从名单里拿掉
@@ -3217,21 +3302,26 @@ class LocaleKeeper:
                 logger.info(f"游戏语言 {cur} → {ZH_LOCALE}（简体中文文字和语音）"
                             + ("，客户端开着，重开一次客户端后生效" if self.changed_while_client_open else ""))
             if watch:
-                if "writable" in did:
-                    logger.info("简中汉化（监视）：语言设置文件不再设成只读，Riot 客户端可以正常保存它自己的设置；"
+                if did & {"writable", "unlocked"}:
+                    logger.info("简中汉化（监视）：语言设置文件不再设成只读、不再禁止写入，Riot 客户端可以正常保存它自己的设置；"
                                 "语言被改回去的时候插件会马上改回来")
                 if "locale" in did:
                     self._note_flip()
             else:
-                # 已经固定住了还被改：这台电脑上只读拦不住 Riot 客户端（它每次启动都把这个文件整个还原）。只说一次。
-                # 这种电脑上靠的是下面 _loop 里的「文件一变马上改回来」：赶在 Riot 客户端开始换语言包之前
-                if self._pinned and not self._pin_broken and did & {"locale", "readonly"}:
-                    self._pin_broken = True
-                    logger.warning(f"简中汉化：语言设置文件已经设成只读，还是被 Riot 客户端改掉了（语言变成了 {cur}，只读{'被去掉了' if 'readonly' in did else '还在'}）。"
-                                   "这台电脑上只读拦不住它，插件已经马上改回来了；以后每次被改都会马上改回来")
-                elif did - {"locale"} and not self._pin_broken:
-                    logger.info("简中汉化：已经把语言设置固定住（简体中文加进了游戏认可的语言名单，设置文件设成只读），"
+                if "locked" in did:
+                    logger.info("简中汉化：已经把语言设置固定住（简体中文加进了游戏认可的语言名单，设置文件设成只读并禁止写入），"
                                 "Riot 客户端启动时不会再把语言改回去，简体中文的语言包也就不用每次重新下载了")
+                if "lock_failed" in did and "lol" not in self._lock_warned:
+                    self._lock_warned.add("lol")
+                    logger.warning("简中汉化：没能给语言设置文件加上「禁止写入」（插件不是管理员身份？）。只读拦不住 Riot 客户端，"
+                                   "它每次启动都可能把语言改回去、重新下载语言包；用管理员身份打开一次插件就好")
+                # 已经固定过了还被改：权限没加上，Riot 客户端把只读去掉、把这个文件整个还原了。
+                # 这时靠 _loop 里的「文件一变马上改回来」顶着，抢得太凶 _note_flip 会让它歇一分钟
+                if self._pinned and "locale" in did:
+                    self._note_flip()
+                    if not self._pin_broken:
+                        self._pin_broken = True
+                        logger.warning(f"简中汉化：语言设置被 Riot 客户端改掉了（语言变成了 {cur}），插件已经改回来")
                 self._pinned = True
             self.last_error = ""
         except Exception as e:
