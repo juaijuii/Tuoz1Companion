@@ -2089,7 +2089,7 @@ class Companion:
                             logger.debug(f"查询玩家 {puuid} 失败: {e}")
                     # 开了匿名模式的人（v1.17.4）：游戏里别人看到的是他的英雄名，不是他的 ID，赌局里列他的 ID 大家对不上是谁。
                     # 所以同队的匿名队友不进 teammates、players 里名字留空——机器人对「同队、没名字、有英雄」的人
-                    # 本来就按英雄列按钮（「玩卡萨丁的队友」），结算也按英雄认他。查到的真名另放在 real_name / real_tag，
+                    # 本来就按英雄列按钮（按钮上写英雄名「卡萨丁」），结算也按英雄认他。查到的真名另放在 real_name / real_tag，
                     # 机器人对黑名单用得上。对面的匿名玩家名字照旧带着（赌局里不列对面的人，黑名单预警要靠名字）
                     anon = bool(t.get("_anon")) and t.get("puuid") != my_puuid
                     if puuid or name:
