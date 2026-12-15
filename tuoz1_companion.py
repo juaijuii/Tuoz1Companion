@@ -52,7 +52,7 @@ import urllib.request
 from pathlib import Path
 
 APP_NAME = "Tuoz1 Companion"
-VERSION = "1.17.3"
+VERSION = "1.17.4"
 PROTOCOL_VERSION = 1
 SERVER_URL = "http://api.tuoz1bot.com:5016"   # 机器人地址写死；--server 只能临时覆盖，不会写进配置
 
@@ -952,6 +952,53 @@ SCOUT_DETAIL_GAMES = 10       # 开局情报：每人最多补查几局详情（
 SCOUT_DETAIL_SECONDS = 8      # 补查详情最多等这么久，读条时间有限
 SCOUT_MAX_GAME_TIME = 180     # 中途打开插件时，游戏内时间超过这么多秒就不查开局情报了
 ARENA_QUEUE_IDS = {1700, 1710, 1740, 1750}   # 斗魂竞技场的队列：开局情报不查（模式名字有时拿不到，靠队列和人数兜底）
+TEAM_SIZE = 5                 # 两队名单里少的人只在五个人一队的模式里找回来
+
+
+def roster_extras(teams: list, picks: list, per_team: int | None) -> tuple[list, bool | None]:
+    """客户端给的两队名单（gameData.teamOne / teamTwo）里少的人，从选人名单（playerChampionSelections）里找回来（v1.17.4）。
+    返回 ([该补给 teamOne 的, 该补给 teamTwo 的], 选人名单的顺序和两队对不对得上)；补的每一项是 {"puuid", "championId"}。
+
+    有的局两队名单会少人——那个人整个不在名单里，不是没名字。机器人日志（2026-12-14）：40 分钟 26 次开局通知里 5 次
+    只带 3 个队友，赌局里就没有他的按钮（他却照样能当 MVP / 战犯）。国服插件先碰到、先修的（v2.9.5）：那边一个月里
+    名单不齐的 1252 局，同一份数据里的选人名单全是十项、十项都带 puuid。
+
+    他是哪一队的：
+    - 只有一队缺人：就是那一队的（另一队满了）
+    - 两队都缺：看他在选人名单里排第几——前五项是 teamOne、后五项是 teamTwo（实测过一局，见 AramAssistant.game_info）。
+      这一条先拿名单里认得的人验一遍，这局里个个对得上才用；对不上就不补
+    分不清就不补：机器人拿同队的人开盘、认 MVP / 战犯，把对面的人补进自己这队比少一个人糟得多。
+    只管五个人一队、选人名单正好十个不重样的 puuid 的局；名单里有选人名单对不上的人（电脑玩家没有 puuid）也不补"""
+    none = [[], []]
+    size = per_team or TEAM_SIZE
+    ids = [str(x.get("puuid") or "") for x in picks]
+    if len(teams) != 2 or size != TEAM_SIZE or len(ids) != 2 * size or not all(ids) or len(set(ids)) != len(ids):
+        return none, None
+    where = {puuid: n for n, puuid in enumerate(ids)}
+    known = {}
+    for i, team in enumerate(teams):
+        for t in team:
+            puuid = str(t.get("puuid") or "")
+            if not puuid or puuid not in where or puuid in known:
+                return none, None
+            known[puuid] = i
+    order_ok = all((where[puuid] < size) == (i == 0) for puuid, i in known.items()) if known else None
+    short = [size - len(team) for team in teams]
+    extra = [n for n, puuid in enumerate(ids) if puuid not in known]
+    if not extra or min(short) < 0:
+        return none, order_ok
+    if not short[0] or not short[1]:
+        side = {n: (0 if short[0] else 1) for n in extra}
+    elif order_ok and len(known) >= 6:
+        side = {n: (0 if n < size else 1) for n in extra}
+    else:
+        return none, order_ok
+    out = [[], []]
+    for n in extra:
+        out[side[n]].append({"puuid": ids[n], "championId": picks[n].get("championId")})
+    if [len(x) for x in out] != short:
+        return none, order_ok
+    return out, order_ok
 
 
 def _team_damage(participants: list, team_id) -> int | None:
@@ -2004,9 +2051,23 @@ class Companion:
                 return str(t.get("gameName") or t.get("summonerName") or t.get("summonerInternalName") or "").strip()
 
             teammates, players = [], []
-            for team_no, team in enumerate((game_data.get("teamOne") or [], game_data.get("teamTwo") or []), 1):
-                entries = [t for t in team if isinstance(t, dict)]
+            teams = [[t for t in (game_data.get(side) or []) if isinstance(t, dict)] for side in ("teamOne", "teamTwo")]
+            # 客户端给的两队名单有时整个少一个人（见 roster_extras）：从同一份数据里的选人名单找回来，只带 puuid 和英雄，
+            # 名字在下面和别人一样按 puuid 查。名单原来的形状另外报给机器人（roster），好知道这种局有多少、补得对不对
+            raw_sizes = [len(team) for team in teams]
+            nameless = [sum(1 for t in team if not t.get("puuid") and not entry_name(t)) for team in teams]
+            picks = [x for x in game_data.get("playerChampionSelections") or [] if isinstance(x, dict)]
+            per_team = queue.get("numPlayersPerTeam")
+            per_team = per_team if isinstance(per_team, int) and not isinstance(per_team, bool) and per_team > 0 else None
+            extras, pick_order = roster_extras(teams, picks, per_team)
+            for i, added in enumerate(extras):
+                teams[i].extend(added)
+            restored = [len(added) for added in extras]
+            mine_no = None
+            for team_no, entries in enumerate(teams, 1):
                 mine = any(t.get("puuid") == my_puuid or entry_name(t).lower() == my_name for t in entries)
+                if mine and mine_no is None:
+                    mine_no = team_no
                 for t in entries:
                     name = entry_name(t)
                     tag = str(t.get("tagLine") or "").strip()
@@ -2027,7 +2088,14 @@ class Companion:
                         teammates.append({"game_name": name, "tag_line": tag})
             logger.info("同队队友: " + (", ".join(f"{t['game_name']}#{t['tag_line']}" for t in teammates) or "（对局数据里没有队友信息）"))
             hidden = sum(1 for p in players if not p["game_name"])
-            logger.info(f"对局共 {len(players)} 人" + (f"，{hidden} 人查不到名字" if hidden else "") + "，已交给机器人对黑名单")
+            note = ""
+            if sum(restored):
+                where = (f"我方 {restored[mine_no - 1]} 人、对面 {restored[2 - mine_no]} 人" if mine_no
+                         else f"两边 {restored[0]} 人、{restored[1]} 人")
+                note = f"，客户端给的名单里少了 {sum(restored)} 人，已经从选人名单里找回来（{where}）"
+            elif all(3 <= n <= TEAM_SIZE for n in raw_sizes) and sum(raw_sizes) < 2 * TEAM_SIZE:
+                note = f"，比五对五少 {2 * TEAM_SIZE - sum(raw_sizes)} 人（客户端没给他的身份，选人名单里也找不回来，赌局里不会有他的按钮）"
+            logger.info(f"对局共 {len(players)} 人" + (f"，{hidden} 人查不到名字" if hidden else "") + note + "，已交给机器人对黑名单")
             try:
                 platform = self.lcu.platform_id()
             except Exception:
@@ -2056,6 +2124,11 @@ class Companion:
             arena = (payload["game_mode"].upper() == "CHERRY" or payload["queue_id"] in ARENA_QUEUE_IDS
                      or team_sizes != [5, 5])
             payload["team_sizes"] = team_sizes
+            # 名单的形状（只有人数，没有名字）：teams = 客户端给的两队各几项，restored = 从选人名单补回来几个，
+            # pick_order = 选人名单的顺序和两队对不对得上（前五项 teamOne、后五项 teamTwo；None = 这局没法验）
+            payload["roster"] = {"teams": raw_sizes, "nameless": nameless, "picks": len(picks),
+                                 "picks_puuid": sum(1 for x in picks if x.get("puuid")), "per_team": per_team,
+                                 "restored": restored, "pick_order": pick_order}
             if early and not payload["is_custom"] and not arena and self.scouted_game != game_id:
                 self.scouted_game = game_id            # 开局通知没发出去会重发，开局情报只查一遍
                 threading.Thread(target=self.scout_enemies, args=(game_id, payload, players), daemon=True).start()
@@ -4813,6 +4886,17 @@ class AramAssistant:
                                         "is_me": bool(puuid) and t.get("puuid") == puuid})
             # 读条界面上卡片的左右顺序不是 teamOne / teamTwo 的顺序，而是 playerChampionSelections 的顺序
             # （实测一局：这份名单和读条界面、和战绩里的参赛者编号完全一致）。上排是 teamOne，下排是 teamTwo
+            # 两队名单里少的人从这份名单里找回来（v1.17.4，见 roster_extras）：以前少了人，这局读条界面的战绩标签就对不上位置
+            raw_picks = [x for x in data.get("playerChampionSelections") or [] if isinstance(x, dict)]
+            per_team = queue.get("numPlayersPerTeam")
+            per_team = per_team if isinstance(per_team, int) and not isinstance(per_team, bool) and per_team > 0 else None
+            extras, _ = roster_extras([[t for t in data.get(side) or [] if isinstance(t, dict)] for side in ("teamOne", "teamTwo")],
+                                      raw_picks, per_team)
+            for team_no, added in enumerate(extras, 1):
+                for t in added:
+                    cid = t.get("championId") if isinstance(t.get("championId"), int) else 0
+                    members.append({"puuid": t["puuid"], "champion_id": cid, "team": team_no,
+                                    "is_me": bool(puuid) and t["puuid"] == puuid})
             by_puuid = {mb["puuid"]: mb for mb in members if mb["puuid"]}
             # 没有 puuid 的（电脑玩家）记成空串：以前是 None，下面排序时 None 和字符串比不了，整段报错，这一局就一直读不到队伍和英雄
             picks = [str(x.get("puuid") or "") for x in data.get("playerChampionSelections") or [] if isinstance(x, dict)]
