@@ -2064,9 +2064,12 @@ class Companion:
             per_team = per_team if isinstance(per_team, int) and not isinstance(per_team, bool) and per_team > 0 else None
             extras, pick_order = roster_extras(teams, picks, per_team)
             for i, added in enumerate(extras):
+                for t in added:
+                    t["_anon"] = True          # 名单里没有他 = 他开了匿名模式（目前知道的唯一原因）
                 teams[i].extend(added)
             restored = [len(added) for added in extras]
             mine_no = None
+            anon_mates = []                    # 开了匿名模式的队友用的英雄（只为了日志）
             for team_no, entries in enumerate(teams, 1):
                 mine = any(t.get("puuid") == my_puuid or entry_name(t).lower() == my_name for t in entries)
                 if mine and mine_no is None:
@@ -2084,13 +2087,25 @@ class Companion:
                             tag = str(info.get("tagLine") or tag or "").strip()
                         except Exception as e:
                             logger.debug(f"查询玩家 {puuid} 失败: {e}")
+                    # 开了匿名模式的人（v1.17.4）：游戏里别人看到的是他的英雄名，不是他的 ID，赌局里列他的 ID 大家对不上是谁。
+                    # 所以同队的匿名队友不进 teammates、players 里名字留空——机器人对「同队、没名字、有英雄」的人
+                    # 本来就按英雄列按钮（「玩卡萨丁的队友」），结算也按英雄认他。查到的真名另放在 real_name / real_tag，
+                    # 机器人对黑名单用得上。对面的匿名玩家名字照旧带着（赌局里不列对面的人，黑名单预警要靠名字）
+                    anon = bool(t.get("_anon")) and t.get("puuid") != my_puuid
                     if puuid or name:
-                        players.append({"lcu_puuid": puuid, "game_name": name, "tag_line": tag, "team": team_no,
-                                        "is_me": t.get("puuid") == my_puuid, "champion_id": t.get("championId")})
-                    if mine and t.get("puuid") != my_puuid and name and name.lower() != my_name:
+                        player = {"lcu_puuid": puuid, "game_name": name, "tag_line": tag, "team": team_no,
+                                  "is_me": t.get("puuid") == my_puuid, "champion_id": t.get("championId")}
+                        if anon:
+                            player.update(anonymous=True, real_name=name, real_tag=tag)
+                            if mine:
+                                player.update(game_name="", tag_line="")
+                                anon_mates.append(self.champions.get(str(t.get("championId")), "") or "?")
+                        players.append(player)
+                    if mine and not anon and t.get("puuid") != my_puuid and name and name.lower() != my_name:
                         teammates.append({"game_name": name, "tag_line": tag})
-            logger.info("同队队友: " + (", ".join(f"{t['game_name']}#{t['tag_line']}" for t in teammates) or "（对局数据里没有队友信息）"))
-            hidden = sum(1 for p in players if not p["game_name"])
+            logger.info("同队队友: " + (", ".join(f"{t['game_name']}#{t['tag_line']}" for t in teammates) or "（对局数据里没有队友信息）")
+                        + (f"；另有 {len(anon_mates)} 个队友开了匿名模式，赌局里按英雄显示（{'、'.join(anon_mates)}）" if anon_mates else ""))
+            hidden = sum(1 for p in players if not p["game_name"] and not p.get("anonymous"))
             note = ""
             if sum(restored):
                 where = (f"我方 {restored[mine_no - 1]} 人、对面 {restored[2 - mine_no]} 人" if mine_no
