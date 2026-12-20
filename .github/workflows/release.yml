@@ -65,6 +65,11 @@ jobs:
       - name: 自检本机认字能用
         run: dist\Tuoz1Companion.exe --ocr-selftest
 
+      # 连机器人走 HTTPS（v1.17.5）：打出来的 exe 在这台干净的 Windows 上验不过机器人的证书、连不上的话，这一步失败，不发版。
+      # 只问首页，不带令牌。机器人自己没开（反代回 502）不算失败，证书验过了就行
+      - name: 自检 exe 连得上机器人（HTTPS）
+        run: dist\Tuoz1Companion.exe --net-selftest
+
       # 给 exe 签名（见 tools/sign_release.py）：连不上 GitHub 的玩家会从机器人下载新版本，插件靠这个签名确认没被换过。
       # 私钥是仓库的 Actions 密钥 RELEASE_SIGNING_KEY；没有密钥、或者和插件里的公钥对不上，这一步失败，不发版。
       # 放在打包之后装 cryptography：它不该被打进 exe

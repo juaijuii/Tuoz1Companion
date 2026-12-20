@@ -479,6 +479,20 @@ class _QuickHTTPSConnection(http.client.HTTPSConnection):
         super().__init__(*args, **kwargs)
         self._create_connection = _quick_connect
 
+    def connect(self):
+        """连上了、但对面拿出来的证书不对：把「上次连通的地址」忘掉，下一次重新从 IPv4 试起（v1.17.5）。
+        机器人的域名同时有 IPv4 和 IPv6 两个地址，只有 IPv4 那个通到机器人；IPv6 那个连得上 443，但那是另一台机器、
+        证书是别的域名的。平时先试 IPv4，碰不到它。可只要有一次 IPv4 没连上（对面重启、线路抖一下）、落到了 IPv6 上，
+        _quick_connect 就把它记成「上次连通的地址」，之后每次都先连它、每次都报证书不对，一直到重开插件
+        （实测：记着 IPv6 以后连着三次都是 CERTIFICATE_VERIFY_FAILED）。
+        经代理连的不管：那时候连的是代理的地址，证书对不对和它没关系"""
+        try:
+            super().connect()
+        except ssl.SSLError:
+            if not self._tunnel_host:
+                _GOOD_ADDR.pop((self.host, self.port), None)
+            raise
+
 
 class _QuickHTTPHandler(urllib.request.HTTPHandler):
     def http_open(self, req):
@@ -488,6 +502,72 @@ class _QuickHTTPHandler(urllib.request.HTTPHandler):
 class _QuickHTTPSHandler(urllib.request.HTTPSHandler):
     def https_open(self, req):
         return self.do_open(_QuickHTTPSConnection, req, context=self._quick_context)
+
+
+# Let's Encrypt 的两张根证书（ISRG Root X1，2035-06 到期；ISRG Root X2，2040-09 到期），机器人的 HTTPS 证书是它签的（v1.17.5）。
+# 为什么自带：Python 验证书只认 Windows 根证书库里「已经装着」的根，而 Windows 的根证书是用到才装的——
+# 一台没用系统自带的方式连过 Let's Encrypt 网站的电脑上，库里可能没有这两张，那里插件就会报证书验证失败、连不上机器人。
+# 自带以后不看那台电脑装没装。两张都是从 Windows 根证书库里取出来的，SHA-256 指纹和 Let's Encrypt 公布的一致：
+#   X1  96BCEC06264976F37460779ACF28C5A7CFE8A3C0AAE11A8FFCEE05C0BDDF08C6
+#   X2  69729B8E15A86EFC177A57AFB7171DFC64ADD28C2FCA8CF1507E34453CCB1470
+# 只是多信这两张，Windows 根证书库照旧用；机器人以后换别家的证书也照常能验
+EXTRA_ROOTS_PEM = """\
+-----BEGIN CERTIFICATE-----
+MIIFazCCA1OgAwIBAgIRAIIQz7DSQONZRGPgu2OCiwAwDQYJKoZIhvcNAQELBQAw
+TzELMAkGA1UEBhMCVVMxKTAnBgNVBAoTIEludGVybmV0IFNlY3VyaXR5IFJlc2Vh
+cmNoIEdyb3VwMRUwEwYDVQQDEwxJU1JHIFJvb3QgWDEwHhcNMTUwNjA0MTEwNDM4
+WhcNMzUwNjA0MTEwNDM4WjBPMQswCQYDVQQGEwJVUzEpMCcGA1UEChMgSW50ZXJu
+ZXQgU2VjdXJpdHkgUmVzZWFyY2ggR3JvdXAxFTATBgNVBAMTDElTUkcgUm9vdCBY
+MTCCAiIwDQYJKoZIhvcNAQEBBQADggIPADCCAgoCggIBAK3oJHP0FDfzm54rVygc
+h77ct984kIxuPOZXoHj3dcKi/vVqbvYATyjb3miGbESTtrFj/RQSa78f0uoxmyF+
+0TM8ukj13Xnfs7j/EvEhmkvBioZxaUpmZmyPfjxwv60pIgbz5MDmgK7iS4+3mX6U
+A5/TR5d8mUgjU+g4rk8Kb4Mu0UlXjIB0ttov0DiNewNwIRt18jA8+o+u3dpjq+sW
+T8KOEUt+zwvo/7V3LvSye0rgTBIlDHCNAymg4VMk7BPZ7hm/ELNKjD+Jo2FR3qyH
+B5T0Y3HsLuJvW5iB4YlcNHlsdu87kGJ55tukmi8mxdAQ4Q7e2RCOFvu396j3x+UC
+B5iPNgiV5+I3lg02dZ77DnKxHZu8A/lJBdiB3QW0KtZB6awBdpUKD9jf1b0SHzUv
+KBds0pjBqAlkd25HN7rOrFleaJ1/ctaJxQZBKT5ZPt0m9STJEadao0xAH0ahmbWn
+OlFuhjuefXKnEgV4We0+UXgVCwOPjdAvBbI+e0ocS3MFEvzG6uBQE3xDk3SzynTn
+jh8BCNAw1FtxNrQHusEwMFxIt4I7mKZ9YIqioymCzLq9gwQbooMDQaHWBfEbwrbw
+qHyGO0aoSCqI3Haadr8faqU9GY/rOPNk3sgrDQoo//fb4hVC1CLQJ13hef4Y53CI
+rU7m2Ys6xt0nUW7/vGT1M0NPAgMBAAGjQjBAMA4GA1UdDwEB/wQEAwIBBjAPBgNV
+HRMBAf8EBTADAQH/MB0GA1UdDgQWBBR5tFnme7bl5AFzgAiIyBpY9umbbjANBgkq
+hkiG9w0BAQsFAAOCAgEAVR9YqbyyqFDQDLHYGmkgJykIrGF1XIpu+ILlaS/V9lZL
+ubhzEFnTIZd+50xx+7LSYK05qAvqFyFWhfFQDlnrzuBZ6brJFe+GnY+EgPbk6ZGQ
+3BebYhtF8GaV0nxvwuo77x/Py9auJ/GpsMiu/X1+mvoiBOv/2X/qkSsisRcOj/KK
+NFtY2PwByVS5uCbMiogziUwthDyC3+6WVwW6LLv3xLfHTjuCvjHIInNzktHCgKQ5
+ORAzI4JMPJ+GslWYHb4phowim57iaztXOoJwTdwJx4nLCgdNbOhdjsnvzqvHu7Ur
+TkXWStAmzOVyyghqpZXjFaH3pO3JLF+l+/+sKAIuvtd7u+Nxe5AW0wdeRlN8NwdC
+jNPElpzVmbUq4JUagEiuTDkHzsxHpFKVK7q4+63SM1N95R1NbdWhscdCb+ZAJzVc
+oyi3B43njTOQ5yOf+1CceWxG1bQVs5ZufpsMljq4Ui0/1lvh+wjChP4kqKOJ2qxq
+4RgqsahDYVvTH9w7jXbyLeiNdd8XM2w9U/t7y0Ff/9yi0GE44Za4rF2LN9d11TPA
+mRGunUHBcnWEvgJBQl9nJEiU0Zsnvgc/ubhPgXRR4Xq37Z0j4r7g1SgEEzwxA57d
+emyPxgcYxn/eR44/KJ4EBs+lVDR3veyJm+kXQ99b21/+jh5Xos1AnX5iItreGCc=
+-----END CERTIFICATE-----
+-----BEGIN CERTIFICATE-----
+MIICGzCCAaGgAwIBAgIQQdKd0XLq7qeAwSxs6S+HUjAKBggqhkjOPQQDAzBPMQsw
+CQYDVQQGEwJVUzEpMCcGA1UEChMgSW50ZXJuZXQgU2VjdXJpdHkgUmVzZWFyY2gg
+R3JvdXAxFTATBgNVBAMTDElTUkcgUm9vdCBYMjAeFw0yMDA5MDQwMDAwMDBaFw00
+MDA5MTcxNjAwMDBaME8xCzAJBgNVBAYTAlVTMSkwJwYDVQQKEyBJbnRlcm5ldCBT
+ZWN1cml0eSBSZXNlYXJjaCBHcm91cDEVMBMGA1UEAxMMSVNSRyBSb290IFgyMHYw
+EAYHKoZIzj0CAQYFK4EEACIDYgAEzZvVn4CDCuwJSvMWSj5cz3es3mcFDR0HttwW
++1qLFNvicWDEukWVEYmO6gbf9yoWHKS5xcUy4APgHoIYOIvXRdgKam7mAHf7AlF9
+ItgKbppbd9/w+kHsOdx1ymgHDB/qo0IwQDAOBgNVHQ8BAf8EBAMCAQYwDwYDVR0T
+AQH/BAUwAwEB/zAdBgNVHQ4EFgQUfEKWrt5LSDv6kviejM9ti6lyN5UwCgYIKoZI
+zj0EAwMDaAAwZQIwe3lORlCEwkSHRhtFcP9Ymd70/aTSVaYgLXTWNLxBo1BfASdW
+tL4ndQavEi51mI38AjEAi/V3bNTIZargCyzuFJ0nN6T5U6VR5CmD1/iQMVtCnwr1
+/q4AaOeMSQ+2b1tbFfLn
+-----END CERTIFICATE-----
+"""
+
+
+def _tls_context() -> ssl.SSLContext:
+    """连外面的服务器用的证书设置：照常验证书、验域名，根证书用系统的，再加上 EXTRA_ROOTS_PEM"""
+    ctx = ssl.create_default_context()
+    try:
+        ctx.load_verify_locations(cadata=EXTRA_ROOTS_PEM)
+    except Exception as e:                            # 加不上不要紧，系统里有的照样能用
+        logger.debug(f"自带的根证书没加上: {e}")
+    return ctx
 
 
 DIRECT_FIRST_HOSTS = {urllib.parse.urlsplit(SERVER_URL).hostname or ""}     # 这些域名先直连（机器人）；BotAPI 会把它实际连的那个也加进来
@@ -506,6 +586,13 @@ def _system_proxies() -> dict:
         return {}
 
 
+def _make_opener(proxies: dict, context: ssl.SSLContext):
+    """对外请求用的 opener：代理只用给它的这一套（空的 = 直连，不让 Python 自己去读系统里设的），连接走 _quick_connect"""
+    https = _QuickHTTPSHandler()
+    https._quick_context = context
+    return urllib.request.build_opener(urllib.request.ProxyHandler(proxies), _QuickHTTPHandler(), https)
+
+
 def _opener_for(proxies: dict):
     """走这套代理的 opener；proxies 是空的 = 直连"""
     global _OPENER
@@ -514,9 +601,7 @@ def _opener_for(proxies: dict):
     key = tuple(sorted(proxies.items()))
     opener = _PROXY_OPENERS.get(key) if proxies else None
     if opener is None:
-        https = _QuickHTTPSHandler()
-        https._quick_context = ssl.create_default_context()
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler(proxies), _QuickHTTPHandler(), https)
+        opener = _make_opener(proxies, _tls_context())
         if proxies:
             if len(_PROXY_OPENERS) > 4:
                 _PROXY_OPENERS.clear()
@@ -4184,6 +4269,39 @@ def ocr_selftest() -> int:
     reads = LOCAL_OCR.read(bytes(260 * 92 * 4), 260, 92)       # 一条全黑的图：应该什么都读不到
     print(f"OCR OK: {len(LOCAL_OCR.chars)} chars, load {time.time() - started:.2f}s, blank -> {reads}")
     return 0 if not reads else 1
+
+
+def net_selftest() -> int:
+    """--net-selftest：打包以后检查连机器人的 HTTPS 走不走得通（v1.17.5）。只问首页，不带令牌、不读配置。
+    两样都试：平时的证书设置（系统的根证书 + 自带的两张）；只靠自带的两张（一台系统里没有 Let's Encrypt 根证书的电脑就是这样）。
+    平时的那样通了就返回 0——对面回什么状态码都算通（证书验过了、话传到了）；只靠自带的不通只提醒，
+    机器人哪天换了别家的证书就会这样。打包机的控制台不是 UTF-8，所以只打英文"""
+    def ask(label: str, context) -> bool:
+        started = time.time()
+        opener = _make_opener({}, context)               # 直连，不看系统代理
+        req = urllib.request.Request(SERVER_URL + "/", headers={"User-Agent": f"tuoz1-companion/{VERSION}"})
+        try:
+            with opener.open(req, timeout=20) as resp:
+                status = resp.status
+        except urllib.error.HTTPError as e:
+            status = e.code
+        except Exception as e:
+            why = f"{type(e).__name__}: {getattr(e, 'reason', e)}".encode("ascii", "replace").decode()[:300]
+            print(f"NET FAIL ({label}): {SERVER_URL} -> {why}")
+            return False
+        url = urllib.parse.urlsplit(SERVER_URL)
+        addr = _GOOD_ADDR.get((url.hostname, url.port or 443))
+        family = "IPv6" if addr and ":" in str(addr[0]) else "IPv4" if addr else "?"
+        print(f"NET OK ({label}): {SERVER_URL} -> HTTP {status}, {family}, {time.time() - started:.2f}s")
+        return True
+
+    print(f"python {sys.version.split()[0]}, {ssl.OPENSSL_VERSION}")
+    normal = ask("system + bundled roots", _tls_context())
+    only = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    only.load_verify_locations(cadata=EXTRA_ROOTS_PEM)
+    if not ask("bundled roots only", only):
+        print("NET WARN: the bot's certificate does not chain to the bundled roots any more")
+    return 0 if normal else 1
 
 
 def aram_norm(text) -> str:
@@ -8730,6 +8848,7 @@ def main() -> int:
     parser.add_argument("--avatar-wall-selftest", action="store_true", help="检查头像墙（彩蛋功能）的文件带没带上，然后退出")
     parser.add_argument("--ocr-selftest", action="store_true", help="检查本机认字能不能用（模型和运行库在不在），然后退出")
     parser.add_argument("--history-test", action="store_true", help="量一下查别人的战绩有多快（直连和客户端代查各几秒；客户端要开着），结果写进日志，然后退出")
+    parser.add_argument("--net-selftest", action="store_true", help="检查连机器人的加密连接走不走得通（只问首页，不带令牌），然后退出")
     parser.add_argument("--no-elevate", action="store_true", help="启动时不申请管理员权限（对局里按住 Tab 看出装可能没反应）")
     parser.add_argument("--elevated", action="store_true", help=argparse.SUPPRESS)    # 申请权限之后开出来的那个自己带着它
     parser.add_argument("--allow-multi", action="store_true", help=argparse.SUPPRESS)  # 调试用：允许同时开好几个
@@ -8741,6 +8860,8 @@ def main() -> int:
         return ocr_selftest()
     if args.avatar_wall_selftest:
         return avatar_wall_selftest()
+    if args.net_selftest:
+        return net_selftest()
 
     setup_logging(args.verbose)
     if args.history_test:
