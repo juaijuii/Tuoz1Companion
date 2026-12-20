@@ -52,9 +52,10 @@ import urllib.request
 from pathlib import Path
 
 APP_NAME = "Tuoz1 Companion"
-VERSION = "1.17.4"
+VERSION = "1.17.5"
 PROTOCOL_VERSION = 1
-SERVER_URL = "http://api.tuoz1bot.com:5016"   # 机器人地址写死；--server 只能临时覆盖，不会写进配置
+SERVER_URL = "https://api.tuoz1bot.com"   # 机器人地址写死；--server 只能临时覆盖，不会写进配置。
+# v1.17.5 起走 HTTPS（群晖反代 → 机器人 5016），令牌和战绩不再明文过公网。连不上就照常报错重试，不要退回 http：被挡掉 443 就自动退回明文等于没改
 
 IS_WINDOWS = sys.platform.startswith("win")
 IS_FROZEN = bool(getattr(sys, "frozen", False))
