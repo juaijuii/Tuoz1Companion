@@ -52,7 +52,7 @@ import urllib.request
 from pathlib import Path
 
 APP_NAME = "Tuoz1 Companion"
-VERSION = "1.17.5"
+VERSION = "1.17.6"
 PROTOCOL_VERSION = 1
 SERVER_URL = "https://api.tuoz1bot.com"   # 机器人地址写死；--server 只能临时覆盖，不会写进配置。
 # v1.17.5 起走 HTTPS（群晖反代 → 机器人 5016），令牌和战绩不再明文过公网。连不上就照常报错重试，不要退回 http：被挡掉 443 就自动退回明文等于没改
@@ -154,6 +154,9 @@ LOOP_RESTART_SECONDS = 5             # 主循环出了没想到的错，歇这�
 RECONNECT_WAIT_SECONDS = 3           # 查战绩时和客户端断开了，歇这么久再重连
 START_RETRY_SECONDS = 180            # 开局通知没发出去：这么久以内接着重发
 START_RETRY_EVERY = 20               # ……每隔这么久发一次（机器人那边限每分钟 4 次）
+GAME_LIVE_WATCH_MAX = 900            # 开局通知发出去以后，最多等这么久的读条结束（见 Companion.watch_loading）
+GAME_LIVE_POLL = 1.0                 # ……每隔这么久看一次
+GAME_LIVE_RETRY_WAITS = (5, 10, 20, 30)   # 「读条结束」没报成：隔这么多秒再报，一共 5 次（机器人那边限每分钟 4 次）
 BOT_RETRY_SECONDS = 30               # 启动时机器人没连上：后台每隔这么久再连一次
 
 logger = logging.getLogger("tuoz1-companion")
@@ -1139,6 +1142,9 @@ class BotAPI:
     def post_game_start(self, payload: dict) -> dict:
         return _http_json("POST", self.server + "/api/companion/game_start", self.headers, body=payload, timeout=30) or {}
 
+    def post_game_live(self, payload: dict) -> dict:
+        return _http_json("POST", self.server + "/api/companion/game_live", self.headers, body=payload, timeout=15) or {}
+
     def post_scout(self, payload: dict) -> dict:
         return _http_json("POST", self.server + "/api/companion/scout", self.headers, body=payload, timeout=30) or {}
 
@@ -1952,6 +1958,8 @@ class Companion:
         self._reauth_lock = threading.Lock()       # 问新令牌同时只问一处
         self.bot_pending = False                   # 启动时机器人没连上：窗口和本机的功能先开着，后台接着连（见 watch_bot）
         self.start_retry = None                    # 没发出去的开局通知：(gameId, 是不是亲眼看到开局, 重试到什么时候, 下次什么时候试)
+        self.loading_game = None                   # 正在等哪一局读条结束（见 watch_loading）；打完了、换了一局就不等了
+        self.live_reported = None                  # 哪一局的「读条结束」已经报过了
         self.scouted_game = None                   # 哪一局的开局情报已经开始查了（开局通知重发时不再查一遍）
         self.loop_error = ""                       # 主循环上一次出的意外（同一种只完整记一次）
         _elevation["handover"] = self.save_handover
@@ -2222,6 +2230,14 @@ class Companion:
             # 读条时就开着插件的照常查；中途才打开的，游戏内时间还没到 SCOUT_MAX_GAME_TIME 也查（v1.6.1）。
             # 中途打开又读不到游戏时间的不查：没法确认是不是已经打了很久
             gt = payload["game_time"]
+            # 读条结束时会再报一次（v1.17.6，见 watch_loading）：机器人看到这个，读条的时间就不算进下注的 2 分钟。
+            # 已经在打的局不带。重发的时候游戏可能已经开始了、只是问不到时间，所以再看一眼游戏的日志——
+            # 不然机器人会当成还在读条，多留出几分钟让人边看边押
+            running = gt is not None and gt >= ARAM_LOADED_AT
+            if gt is None and (self.start_retry or not seen_start):
+                running = bool(GameLog(self.lcu, game_id).started())
+            if not running:
+                payload["reports_live"] = True
             early = seen_start or (isinstance(gt, (int, float)) and gt <= SCOUT_MAX_GAME_TIME)
             # 斗魂竞技场不查：读条时模式名字偶尔是空的，所以再看队列编号，以及是不是两边各 5 人
             team_sizes = [sum(1 for p in players if p.get("team") == n) for n in (1, 2)]
@@ -2244,6 +2260,9 @@ class Companion:
                 logger.info(f"已通知机器人开局，赌局在 {', '.join(opened)} 开盘（队友 {len(teammates)} 人）")
             else:
                 logger.info(f"已通知机器人开局（{resp.get('ignored') or '没有需要开盘的服务器'}）")
+            # 没开盘也照样等：多半是队友的插件先开了，他的插件要是半路关了，就靠这边报
+            if not running:
+                self.watch_loading(game_id, payload["platform"])
             return True
         except HttpError as e:
             if e.status == 404:
@@ -2254,6 +2273,65 @@ class Companion:
         except Exception as e:
             logger.warning(f"通知机器人开局失败: {e}")
             return False
+
+    # --- 读条结束时告诉机器人（v1.17.6）---
+    # 开局通知在读条界面就发了，机器人只能从那一刻数 2 分钟，有人读条特别慢的局，还没开打下注就截止了。
+    # 海克斯助手里也有一段等读条结束的（AramAssistant._prepare_game），但它只在大乱斗、开着助手时才跑，赌局什么模式都有，
+    # 所以这里单独等。那边「连续问不到就当作读条结束」是猜的，这里不报：机器人自己有最晚的截止时间
+    def watch_loading(self, game_id: int, platform: str) -> None:
+        """开始在后台等这一局读条结束。同一局已经在等、或者已经报过了，就什么都不做（客户端断开重连会再发一次开局通知）"""
+        if self.loading_game == game_id or self.live_reported == game_id:
+            return
+        self.loading_game = game_id
+        threading.Thread(target=self._watch_loading, args=(self.lcu, game_id, platform), daemon=True, name="game-live").start()
+
+    def _watch_loading(self, lcu, game_id: int, platform: str) -> None:
+        # lcu 用开始等的那时候的：客户端中途断开（有人设了「对局时关闭客户端」）不影响，问的是游戏自己的接口和日志
+        try:
+            game_log, deadline = GameLog(lcu, game_id), time.time() + GAME_LIVE_WATCH_MAX
+            while self.loading_game == game_id and time.time() < deadline:
+                seconds = live_clock(lcu)
+                # 接口有回应、但时间停在 0：自己加载完了，还在等别人，不算
+                if (seconds is not None and seconds >= ARAM_LOADED_AT) or game_log.started():
+                    self._report_live(lcu, game_id, platform, seconds)
+                    return
+                time.sleep(GAME_LIVE_POLL)
+        except Exception as e:
+            logger.debug(f"等读条结束时出错: {e}")
+        finally:
+            if self.loading_game == game_id:
+                self.loading_game = None
+
+    def _report_live(self, lcu, game_id: int, platform: str, seconds: float | None) -> None:
+        """告诉机器人读条结束了。seconds：游戏里过了几秒，None = 只从日志知道开始了（机器人当成刚开始）"""
+        seen_at = time.time()
+        for attempt in range(len(GAME_LIVE_RETRY_WAITS) + 1):
+            if attempt:
+                time.sleep(GAME_LIVE_RETRY_WAITS[attempt - 1])
+                if self.loading_game != game_id:
+                    return                              # 已经打完了 / 换了一局
+                seconds = live_clock(lcu)               # 隔了一会儿，时间要重新问
+                if seconds is None:
+                    seconds = time.time() - seen_at     # 问不到：至少已经过了这么久，不能再说是刚开始
+            try:
+                resp = self.bot.post_game_live({"game_id": game_id, "platform": platform,
+                                                "game_time": None if seconds is None else round(seconds, 1)})
+            except HttpError as e:
+                if e.status < 500 and e.status != 429:
+                    logger.debug(f"告诉机器人读条结束: {e}")      # 404 = 机器人还没更新；别的再报也一样
+                    return
+                logger.debug(f"告诉机器人读条结束失败（第 {attempt + 1} 次）: {e}")
+            except Exception as e:
+                logger.debug(f"告诉机器人读条结束失败（第 {attempt + 1} 次）: {e}")
+            else:
+                self.live_reported = game_id
+                updated = [str(g) for g in resp.get("updated") or []]
+                if updated:
+                    logger.info(f"读条结束，已告诉机器人（{', '.join(updated)} 的赌局从现在起算截止时间）")
+                else:
+                    logger.debug("读条结束，已告诉机器人（没有要改的赌局）")
+                return
+        logger.info("读条结束，但没能告诉机器人，这局下注按机器人预留的时间截止")
 
     def scout_enemies(self, game_id: int, start_payload: dict, players: list[dict]) -> None:
         """开局情报：对面每个人最近 20 局（直连查不了、让客户端代查时是 10 局）的原始数据交给机器人，谁是大哥、谁开黑由机器人算（改算法不用发新版插件）。
@@ -2802,6 +2880,7 @@ class Companion:
                     if self.current_game_id and self.current_game_id not in self.pending_game_ids:
                         self.pending_game_ids.append(self.current_game_id)
                     self.current_game_id = None
+                    self.loading_game = None                 # 不等这局的读条结束了
                     self.update_after_game = True
                     self.post_game_deadline = now + POST_GAME_WINDOW_SECONDS
                     self.eog_wait_until = now + EOG_WAIT_SECONDS
