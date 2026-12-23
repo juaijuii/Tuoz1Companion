@@ -10,7 +10,7 @@ tuoz1_companion.py — Tuoz1 Bot 客户端插件（Tuoz1 Companion）
 
 机器人地址固定为 SERVER_URL（v1.4.0 起写死在代码里，玩家不需要也不能自己填；
 旧配置文件里保存的地址会在启动时被覆盖）。首次运行只提示输入在 Discord 里用
-/插件令牌 获取的令牌，配置保存在同目录的 companion_config.json。
+/插件令牌 获取的令牌，配置保存在 companion_config.json（打包版在 %APPDATA%\\Tuoz1Companion，源码运行时和脚本放在一起，见 data_dir）。
 
 批量导入黑名单（v1.5.0）：把 League Akari 导出的「标记玩家」JSON 拖到 exe 图标上，
 或者 `tuoz1_companion.py --import-blacklist 文件`。插件通过客户端把 puuid 换成名字，
@@ -52,7 +52,7 @@ import urllib.request
 from pathlib import Path
 
 APP_NAME = "Tuoz1 Companion"
-VERSION = "1.17.6"
+VERSION = "1.17.7"
 PROTOCOL_VERSION = 1
 SERVER_URL = "https://api.tuoz1bot.com"   # 机器人地址写死；--server 只能临时覆盖，不会写进配置。
 # v1.17.5 起走 HTTPS（群晖反代 → 机器人 5016），令牌和战绩不再明文过公网。连不上就照常报错重试，不要退回 http：被挡掉 443 就自动退回明文等于没改
@@ -114,7 +114,7 @@ DATA_DIR = data_dir(IS_WINDOWS and IS_FROZEN, os.environ.get("APPDATA"), APP_DIR
 CONFIG_PATH = DATA_DIR / CONFIG_NAME
 OLD_CONFIG_PATH = APP_DIR / CONFIG_NAME                  # v1.9.7 及更早：配置和 exe 放在一起
 LOG_PATH = APP_DIR / "companion.log"                     # 日志还是和 exe 放在一起
-HANDOVER_PATH = DATA_DIR / "companion_handover.json"     # 让位给管理员身份的自己时，没报完的战绩先存在这儿（见 Companion.save_handover）
+HANDOVER_PATH = DATA_DIR / "companion_handover.json"     # 让位给另一个自己（管理员身份的、更新后的）时，没报完的战绩先存在这儿（见 Companion.save_handover）
 
 
 def carry_args(argv) -> list:
@@ -147,6 +147,8 @@ POST_GAME_WINDOW_SECONDS = 15 * 60   # 结束后最多快查 15 分钟
 RETRY_WINDOW_SECONDS = 30 * 60       # 不在语音频道时，最多等 30 分钟补报
 FAIL_RETRY_WINDOW_SECONDS = 2 * 3600 # 上传失败（机器人重启 / 网络）时最多等 2 小时补报
 RETRY_INTERVAL_SECONDS = 60          # 补报重试间隔（不跟随游戏结束后的快速轮询）
+RETRY_POST_TIMEOUT = 20              # 补报时每局最多等机器人这么久（刚打完那次等 60 秒）：等着的时候主循环看不到新开的一局
+BACKLOG_GAMES = 2                    # 关着插件时打完的局，除了最新的一局，一次最多再补这么多局
 STALE_HISTORY_SECONDS = 12 * 3600    # 战绩列表里的「最新一场」超过这么久就不补报了（只记成基线）
 HANDOVER_WATCH_SECONDS = 120         # 刚启动的这段时间看有没有另一个自己（普通权限的那个）让位时留下来的战绩
 PHASE_POLL_SECONDS = 3
@@ -158,6 +160,8 @@ GAME_LIVE_WATCH_MAX = 900            # 开局通知发出去以后，最多等�
 GAME_LIVE_POLL = 1.0                 # ……每隔这么久看一次
 GAME_LIVE_RETRY_WAITS = (5, 10, 20, 30)   # 「读条结束」没报成：隔这么多秒再报，一共 5 次（机器人那边限每分钟 4 次）
 BOT_RETRY_SECONDS = 30               # 启动时机器人没连上：后台每隔这么久再连一次
+BINDING_RECHECK_SECONDS = 180        # 窗口上挂着「这个号没绑定」这类红字时，每隔这么久再查一次绑好了没有
+SCOUT_RETRY_WAITS = (5, 10, 20)      # 开局情报没发出去（机器人正好在重启）：隔这么多秒再发
 
 logger = logging.getLogger("tuoz1-companion")
 
@@ -725,7 +729,7 @@ OWN_HISTORY_KEEP_SECONDS = 30   # 刚问过的先用着，这么久以内不再�
 # 玩家打完点开「生涯 → 对局记录」，最多有 5 分钟看不到刚打完的那局（2026-12-14 有玩家反馈「刚打完的一局没办法显示」）。
 # 所以「最新一局是哪局」改成插件自己去问战绩服务器（直连，不经过客户端，客户端记着的那份不受影响）；
 # 直连走不通才让客户端代查，而且对局中和打完后的 5 分钟里不问——刚打完的这局本来就是按编号单独查的，不靠列表
-OWN_DIRECT_GAMES = 3            # 直连时只要最新几局（只用得着第一局；一局一百多 KB，不多要）
+OWN_DIRECT_GAMES = 3            # 直连时只要最新几局（最新一局，加上关着插件时打完、要补报的 BACKLOG_GAMES 局；一局一百多 KB，不多要）
 OWN_LIST_HOLD_SECONDS = 300     # 对局中、打完后这么久以内，不让客户端查自己的战绩列表（等它记着的那份过期）
 
 # ----------------------------------------------------------------------------
@@ -853,8 +857,13 @@ class LCU:
         return {str(c["id"]): c["alias"] for c in data if isinstance(c, dict) and c.get("id", -1) > 0 and c.get("alias")}
 
     def latest_match_summary(self) -> tuple[dict | None, str]:
-        """自己战绩列表里最新的一局，和所在的服。先直连战绩服务器；走不通才让客户端代查——
-        那时只用得着最新一局，但要和客户端自己一样要 OWN_HISTORY_GAMES 局（原因见那里）"""
+        """自己战绩列表里最新的一局，和所在的服"""
+        games, platform = self.recent_matches()
+        return (games[0] if games else None), platform
+
+    def recent_matches(self) -> tuple[list, str]:
+        """自己最近几局（最新的在前），和所在的服。先直连战绩服务器（OWN_DIRECT_GAMES 局）；走不通才让客户端代查——
+        那时用不着这么多，但要和客户端自己一样要 OWN_HISTORY_GAMES 局（原因见那里）"""
         hit = self.__dict__.get("_own_latest")
         if hit and time.time() - hit[0] < OWN_HISTORY_KEEP_SECONDS:
             return hit[1]
@@ -864,17 +873,17 @@ class LCU:
             platform = str(games[0].get("platformId") or self.__dict__.get("_platform") or "")
             if platform:
                 self._platform = platform
-            self._own_latest = (time.time(), (games[0], platform))
-            return games[0], platform
+            self._own_latest = (time.time(), (games, platform))
+            return games, platform
         if time.time() < self.__dict__.get("_own_list_hold", 0.0):
-            return None, self.__dict__.get("_platform") or ""               # 刚打完一局：先不让客户端查，等战绩服务器有了再说
+            return [], self.__dict__.get("_platform") or ""                 # 刚打完一局：先不让客户端查，等战绩服务器有了再说
         hist = self.get("/lol-match-history/v1/products/lol/current-summoner/matches"
                         f"?begIndex=0&endIndex={OWN_HISTORY_GAMES - 1}", timeout=20) or {}
         games = ((hist.get("games") or {}).get("games")) or []
         platform = hist.get("platformId") or ""
         if platform:
             self._platform = platform
-        answer = ((games[0] if games else None), platform)
+        answer = (games, platform)
         self._own_latest = (time.time(), answer)
         return answer
 
@@ -1136,8 +1145,8 @@ class BotAPI:
             headers["X-Companion-Features"] = feature_flags(self.config, self.gui)
         return _http_json("GET", url, headers, timeout=90) or {}
 
-    def post_match(self, payload: dict) -> dict:
-        return _http_json("POST", self.server + "/api/companion/match", self.headers, body=payload, timeout=60) or {}
+    def post_match(self, payload: dict, timeout: float = 60) -> dict:
+        return _http_json("POST", self.server + "/api/companion/match", self.headers, body=payload, timeout=timeout) or {}
 
     def post_game_start(self, payload: dict) -> dict:
         return _http_json("POST", self.server + "/api/companion/game_start", self.headers, body=payload, timeout=30) or {}
@@ -1754,7 +1763,7 @@ ELEVATE_LINGER_SECONDS = 6     # 申请到权限、开出管理员身份的自�
 ELEVATE_WAIT_SECONDS = 20       # 确认框最多等这么久；还没人点（自动更新后弹的框常常只在任务栏里闪，人在打游戏根本没看见）就先照常运行
 _elevation = {"pending": False, "handover": None}
 # pending：主线已经不等确认框了，但确认框还挂着没人点。这期间不自动更新（见 check_for_update）
-# handover：让位给管理员身份的自己之前要做的事（Companion 建好以后填上：把只在内存里的东西存下来）
+# handover：让位给另一个自己之前要做的事（Companion 建好以后填上：把只在内存里的东西存下来）
 
 
 def elevation_pending() -> bool:
@@ -1946,9 +1955,18 @@ class Companion:
         self.send_latest_once = bool(args.send_latest)
         self.last_reauth_prompt = 0.0
         self.account_issue = ""                    # 当前登录的号有问题（没绑定 / 令牌是别人的）：窗口上红字提示
+        self.issue_said = None                     # 日志里已经说过的是哪个号的什么问题：隔一会儿就重查一次，同一句不反复说
+        self.next_binding_check = 0.0              # 红字挂着的时候，下次什么时候再查绑好了没有
+        self._binding_lock = threading.Lock()
+        self._binding_busy = self._binding_again = False      # 后台正在查绑定 / 查的途中又有人要查
+        self.gateway_fails = 0                     # 连着几次收到 502 / 503 / 504（见 bot_unwell）
         self.current_game_id: int | None = None   # 正在打的对局
         self.pending_game_ids: list[int] = []      # 已结束、等待战绩生成的对局
+        self.game_owner: dict[int, str] = {}       # 哪一局是哪个号（puuid）打的：战绩还没生成就换了号登录的话，不能用新号的身份去报
+        self.not_mine: set = set()                 # (puuid, gameId)：机器人说这个号不在这局里的，这个号登录着的时候不再报
         self.retry_uploads: dict[int, tuple[dict, str, float]] = {}  # 因不在语音频道被跳过的比赛: gameId -> (payload, match_id, 截止时间)
+        self.partial_ids: set = set()              # retry_uploads 里已经有服务器收下、只差别的服务器还没进语音的那些
+        self.bot_down_until = 0.0                  # 机器人刚才连不上 / 不回应：到这个时刻之前，刚打完的局直接排队，不再等它一次
         self.eog_cache: dict[int, dict[str, dict]] = {}   # gameId -> {puuid: 赛后统计补充字段}
         self.eog_wait_until = 0.0                          # 游戏结束后等待赛后统计的截止时间
         self.next_retry_check = 0.0                        # 补报（不在语音频道）的下一次尝试时间，固定 60 秒间隔
@@ -1960,6 +1978,9 @@ class Companion:
         self.start_retry = None                    # 没发出去的开局通知：(gameId, 是不是亲眼看到开局, 重试到什么时候, 下次什么时候试)
         self.loading_game = None                   # 正在等哪一局读条结束（见 watch_loading）；打完了、换了一局就不等了
         self.live_reported = None                  # 哪一局的「读条结束」已经报过了
+        self.live_due = None                       # 哪一局刚开出盘、还没跟着报过「读条结束」（见 watch_loading）
+        self._live_lock = threading.Lock()         # 上面三个数，主循环和等读条的那条线都会改
+        self.start_names = (None, {})              # 开局通知查到的名字：(gameId, {puuid: (名字, Tag)})，重发时不再问客户端
         self.scouted_game = None                   # 哪一局的开局情报已经开始查了（开局通知重发时不再查一遍）
         self.loop_error = ""                       # 主循环上一次出的意外（同一种只完整记一次）
         _elevation["handover"] = self.save_handover
@@ -1967,8 +1988,23 @@ class Companion:
         self.config.setdefault("sent_game_ids", [])
 
     # --- 与机器人 ---
+    def bot_unwell(self, e: HttpError) -> str:
+        """机器人（或者半路上的代理）回了 5xx，该怎么跟玩家说；没什么好说的返回空串。
+        刚重启时回一两次 503 很平常，连着三次都这样才提代理和加速器——以前第一次就叫人去关，关了也没用"""
+        if "db_unavailable" in str(e.body or ""):          # 机器人自己说的（2026-12-23 起）
+            self.gateway_fails = 0
+            return "机器人暂时连不上数据库，稍后自动再连"
+        if e.status not in (502, 503, 504):
+            self.gateway_fails = 0
+            return ""
+        self.gateway_fails += 1
+        if self.gateway_fails < 3:
+            return "机器人可能正在重启"
+        return ("连着几次都是这样。机器人在重启的话等一两分钟就好；一直不好，多半是中间的代理或网关替它回的："
+                "电脑上开着代理、加速器的话，先关掉再试一次")
+
     def check_bot(self) -> bool:
-        info = None
+        info, db_down, self.gateway_fails = None, False, 0
         for attempt in range(1, 4):
             try:
                 logger.info(f"正在连接机器人 {self.bot.server} ...")
@@ -1978,13 +2014,15 @@ class Companion:
                 if e.status == 401:
                     logger.error("机器人拒绝了这个令牌（401）。请在 Discord 用 /插件令牌 查看令牌。")
                     return "unauthorized"
-                logger.warning(f"连接机器人失败（第 {attempt} 次）: {e}")
-                if attempt == 1 and e.status in (502, 503, 504):
-                    logger.warning("这个回应多半不是机器人给的，是中间的代理或网关替它回的：电脑上开着代理、加速器的话，"
-                                   "先关掉再试一次")
+                said, db_down = self.bot_unwell(e), "db_unavailable" in str(e.body or "")
+                logger.warning(f"连接机器人失败（第 {attempt} 次）: {f'{said}（HTTP {e.status}）' if said else e}")
             except Exception as e:
+                db_down = False
                 logger.warning(f"连接机器人失败（第 {attempt} 次）: {e}")
             time.sleep(5)
+        if info is None and db_down:
+            logger.error("机器人在线，但它暂时连不上数据库，要等它恢复（你的网络和插件没问题）。")
+            return False
         if info is None:
             logger.error("多次连接机器人失败。请检查本机网络是否正常，或机器人是否在线（地址已内置在插件里，不需要自己填）。")
             return False
@@ -2013,7 +2051,8 @@ class Companion:
                     if e.status == 401:
                         self.reauthorize()          # 令牌被拒：在黑框里问一次新的（5 分钟内不重复问），下一轮再连
                     else:
-                        logger.debug(f"机器人还没连上: {e}")
+                        said = self.bot_unwell(e)
+                        (logger.warning if self.gateway_fails == 3 else logger.debug)(f"机器人还没连上: {said or e}")
                     continue
                 except Exception as e:
                     logger.debug(f"机器人还没连上: {_why(e)}")
@@ -2060,45 +2099,86 @@ class Companion:
         self.next_history_check = 0.0
         return True
 
-    def check_binding(self) -> None:
-        """当前登录的号在机器人上绑没绑、令牌是不是它的：有问题记在 account_issue（窗口上红字提示），并在日志里说怎么办"""
-        summoner = self.summoner
+    def recheck_binding(self) -> None:
+        """在后台再查一次当前的号绑没绑（机器人最长要等 90 秒，不能卡着主循环）。正在查的时候又来问：查完接着再查一次"""
+        if self.bot_pending or self.lcu is None or not self.summoner.get("puuid"):
+            return
+        self.next_binding_check = time.time() + BINDING_RECHECK_SECONDS
+        with self._binding_lock:
+            if self._binding_busy:
+                self._binding_again = True
+                return
+            self._binding_busy = True
+
+        def work():
+            while True:
+                try:
+                    self.check_binding(again=True)
+                except Exception as e:
+                    logger.debug(f"查询绑定状态失败: {e}")
+                with self._binding_lock:
+                    if not self._binding_again:
+                        self._binding_busy = False
+                        return
+                    self._binding_again = False
+        threading.Thread(target=work, daemon=True, name="binding").start()
+
+    def check_binding(self, again: bool = False) -> None:
+        """当前登录的号在机器人上绑没绑、令牌是不是它的：有问题记在 account_issue（窗口上红字提示），并在日志里说怎么办。
+        again：不是刚连上客户端，是后来再查的——没查通就保持原样，日志里说过的不重复说"""
+        summoner, headers = self.summoner, self.bot.headers
         name = summoner.get("gameName") or summoner.get("displayName") or "?"
         tag = summoner.get("tagLine") or ""
-        # 让机器人用 Riot 账号接口判断当前账号是否绑定（改过名也能识别）；机器人不支持时退回按游戏名比对
-        bound = None
+        # 让机器人用 Riot 账号接口判断当前账号是否绑定（改过名也能识别）。机器人不支持、或者 Riot 那边没查通
+        # （2026-12-23 起这时不带 current_bound，只有 current_resolved = false）就退回按游戏名比对，不能当成没绑定
+        bound, bindings = None, None
         elsewhere = False
         try:
             info = self.bot.ping(name, tag)
+            bindings = info.get("bindings")
             elsewhere = bool(info.get("current_bound_elsewhere"))     # 机器人 2026-11-09 起才有这个字段
             if "current_bound" in info:
                 bound = bool(info["current_bound"])
-                if bound and info.get("current_bound_as") and str(info["current_bound_as"]).lower() != str(name).lower():
+                if bound and not again and info.get("current_bound_as") and str(info["current_bound_as"]).lower() != str(name).lower():
                     logger.info(f"当前账号在机器人上绑定的名字是 {info['current_bound_as']}（你改过名，不影响使用）")
         except Exception as e:
             logger.debug(f"查询绑定状态失败: {e}")
+            if again:
+                return
+        if self.summoner.get("puuid") != summoner.get("puuid") or self.bot.headers is not headers:
+            return                                  # 查的途中换了号 / 换了令牌 / 客户端断开了：这个结果说的不是现在的情况
+        if isinstance(bindings, list):
+            self.bindings = bindings                # 刚在 Discord 绑的号也在里面
+        said_unbound = bound is False
         if bound is None:
             bound_names = {str(b.get("game_name") or "").strip().lower() for b in self.bindings}
             bound = (not self.bindings) or str(name).strip().lower() in bound_names
         # 令牌是谁的：用它绑定的游戏号来指代（只是插件自己的绑定列表，不涉及别人的信息）
         owner = "、".join(sorted({str(b.get("game_name") or "").strip() for b in self.bindings if b.get("game_name")})[:2])
-        self.account_issue = ""
+        issue = ("这个号是别人绑的，令牌不是它的" if elsewhere and not bound
+                 else "这个号没绑定" if not bound and (self.bindings or said_unbound) else "")
+        had, self.account_issue = self.account_issue, issue
+        said, self.issue_said = self.issue_said, (summoner.get("puuid"), issue)
+        if again and (said == self.issue_said or not issue):
+            if had and not issue:
+                logger.info(f"{name}#{tag} 现在绑定好了，打完的比赛会照常上报")
+            return
+        # 打包版的配置不在插件旁边（见 data_dir），所以写出真实的位置；插件开着时删了也没用：下一次存配置又把旧令牌写回去了
+        how = ((f"点窗口上红字右边的「换令牌」粘贴进去；或者" if self.bot.gui else "")
+               + f"先退出插件，再删掉 {CONFIG_PATH}，重开插件粘贴新令牌")
         if elsewhere and not bound:
-            # 共用令牌：朋友直接拷了别人的插件文件夹（里面的 companion_config.json 带着别人的令牌）
-            self.account_issue = "这个号是别人绑的，令牌不是它的"
+            # 共用令牌：朋友直接拷了别人的插件和配置（companion_config.json 里带着别人的令牌）
             logger.warning(f"当前登录的 {name}#{tag} 是另一个 Discord 账号绑定的，但插件里的令牌属于"
                            f"{f'绑定了「{owner}」的' if owner else '另一个'} Discord 账号（令牌不能共用）。"
                            f"这个号打的比赛和开局情报都没法通过这个插件上报。"
-                           f"如果 {name} 是你的号：用你自己的 Discord 账号输入 /插件令牌 拿你自己的令牌，"
-                           f"然后删掉插件文件夹里的 companion_config.json，重开插件粘贴新令牌。")
-        elif self.bindings and not bound:
-            self.account_issue = "这个号没绑定"
+                           f"如果 {name} 是你的号：用你自己的 Discord 账号输入 /插件令牌 拿你自己的令牌，然后{how}。")
+        elif issue:
             if owner:
                 logger.warning(f"当前登录的账号 {name}#{tag} 没有在机器人上绑定，打完的比赛会被机器人忽略。"
                                f"插件里的令牌属于绑定了「{owner}」的 Discord 账号："
                                f"如果你就是这个 Discord 账号，用 /绑定 {name}#{tag} 把这个号也绑上就行；"
                                f"如果不是，用你自己的 Discord 账号 /绑定 {name}#{tag}，再输入 /插件令牌 拿你自己的令牌，"
-                               f"删掉插件文件夹里的 companion_config.json，重开插件粘贴新令牌（令牌不能共用）。")
+                               f"{how}（令牌不能共用）。")
             else:
                 logger.warning(f"当前登录的账号 {name}#{tag} 没有在机器人上绑定，打完的比赛会被机器人忽略。"
                                f"请在 Discord 用 /绑定 {name}#{tag} 绑定。")
@@ -2135,9 +2215,14 @@ class Companion:
     def notify_game_start(self, game_id: int, seen_start: bool = True) -> bool:
         """进入对局时把 gameId、模式和同队队友告诉机器人。失败只记日志，不影响其它功能。
         seen_start：是不是亲眼看到从选人进入对局（插件中途启动接上一局正在打的对局时为 False）。
-        返回 False = 这次没发出去、过一会儿值得再发（客户端忙没答、机器人没响应 / 在重启）；
-        机器人明确回了话（哪怕是拒绝）都算发过了，返回 True"""
+        返回 False = 过一会儿值得再发：没发出去（客户端忙没答、机器人没响应 / 在重启），或者现在开不了盘、等一下可能就行了
+        （人还没进语音，客户端还没给出队列编号）。机器人回的别的话（哪怕是拒绝、哪怕看不懂）都算发过了，返回 True"""
+        repeat = self.start_retry is not None               # 重发的：名单这些不再往日志里写一遍
+        say = logger.debug if repeat else logger.info
         try:
+            if self.start_names[0] != game_id:
+                self.start_names = (game_id, {})
+            names = self.start_names[1]
             session = self.lcu.get("/lol-gameflow/v1/session") or {}
             game_data = session.get("gameData") or {}
             queue = game_data.get("queue") or {}
@@ -2176,9 +2261,13 @@ class Companion:
                         # 对局数据里往往没有名字（新版客户端、或者对方开了隐藏名字），按 puuid 再查一次：
                         # 客户端这个接口不受隐私设置影响，所以黑名单预警能抓到隐身的人
                         try:
-                            info = self.lcu.summoner_by_puuid(puuid)
-                            name = str(info.get("gameName") or name or "").strip()
-                            tag = str(info.get("tagLine") or tag or "").strip()
+                            if puuid not in names:
+                                info = self.lcu.summoner_by_puuid(puuid)
+                                got = (str(info.get("gameName") or "").strip(), str(info.get("tagLine") or "").strip())
+                                if not got[0]:
+                                    raise ValueError("客户端没给名字")
+                                names[puuid] = got
+                            name, tag = names[puuid][0], names[puuid][1] or tag
                         except Exception as e:
                             logger.debug(f"查询玩家 {puuid} 失败: {e}")
                     # 开了匿名模式的人（v1.17.4）：游戏里别人看到的是他的英雄名，不是他的 ID，赌局里列他的 ID 大家对不上是谁。
@@ -2197,8 +2286,8 @@ class Companion:
                         players.append(player)
                     if mine and not anon and t.get("puuid") != my_puuid and name and name.lower() != my_name:
                         teammates.append({"game_name": name, "tag_line": tag})
-            logger.info("同队队友: " + (", ".join(f"{t['game_name']}#{t['tag_line']}" for t in teammates) or "（对局数据里没有队友信息）")
-                        + (f"；另有 {len(anon_mates)} 个队友开了匿名模式，赌局里按英雄显示（{'、'.join(anon_mates)}）" if anon_mates else ""))
+            say("同队队友: " + (", ".join(f"{t['game_name']}#{t['tag_line']}" for t in teammates) or "（对局数据里没有队友信息）")
+                + (f"；另有 {len(anon_mates)} 个队友开了匿名模式，赌局里按英雄显示（{'、'.join(anon_mates)}）" if anon_mates else ""))
             hidden = sum(1 for p in players if not p["game_name"] and not p.get("anonymous"))
             note = ""
             if sum(restored):
@@ -2207,7 +2296,7 @@ class Companion:
                 note = f"，客户端给的名单里少了 {sum(restored)} 人，已经从选人名单里找回来（{where}）"
             elif all(3 <= n <= TEAM_SIZE for n in raw_sizes) and sum(raw_sizes) < 2 * TEAM_SIZE:
                 note = f"，比五对五少 {2 * TEAM_SIZE - sum(raw_sizes)} 人（客户端没给他的身份，选人名单里也找不回来，赌局里不会有他的按钮）"
-            logger.info(f"对局共 {len(players)} 人" + (f"，{hidden} 人查不到名字" if hidden else "") + note + "，已交给机器人对黑名单")
+            say(f"对局共 {len(players)} 人" + (f"，{hidden} 人查不到名字" if hidden else "") + note + "，已交给机器人对黑名单")
             try:
                 platform = self.lcu.platform_id()
             except Exception:
@@ -2235,7 +2324,10 @@ class Companion:
             # 不然机器人会当成还在读条，多留出几分钟让人边看边押
             running = gt is not None and gt >= ARAM_LOADED_AT
             if gt is None and (self.start_retry or not seen_start):
-                running = bool(GameLog(self.lcu, game_id).started())
+                game_log = GameLog(self.lcu, game_id)
+                running = bool(game_log.started())
+                if running:
+                    gt = payload["game_time"] = game_log.age()      # 日志里也看得出开始多久了
             if not running:
                 payload["reports_live"] = True
             early = seen_start or (isinstance(gt, (int, float)) and gt <= SCOUT_MAX_GAME_TIME)
@@ -2255,15 +2347,23 @@ class Companion:
             resp = self.bot.post_game_start(payload)
             for g in resp.get("blacklist_alerted") or []:
                 logger.warning(f"⚠️ 这局里有黑名单玩家，已在 {g} 提醒")
-            opened = resp.get("opened") or []
+            opened, ignored = resp.get("opened") or [], resp.get("ignored")
+            again = ""
             if opened:
                 logger.info(f"已通知机器人开局，赌局在 {', '.join(opened)} 开盘（队友 {len(teammates)} 人）")
+            elif ignored == "not_in_voice":
+                again = "你不在语音频道，先不开赌局"
+            elif ignored == "custom" and payload["queue_id"] is None and not payload["is_custom"]:
+                again = "客户端还没给出这局的队列，机器人先当成自定义房间了"       # 真正的自定义房间上面认得出来，不重发
             else:
-                logger.info(f"已通知机器人开局（{resp.get('ignored') or '没有需要开盘的服务器'}）")
-            # 没开盘也照样等：多半是队友的插件先开了，他的插件要是半路关了，就靠这边报
-            if not running:
-                self.watch_loading(game_id, payload["platform"])
-            return True
+                logger.info(f"已通知机器人开局（{ignored or '没有需要开盘的服务器'}）")
+            if again:
+                say(f"已通知机器人开局：{again}；{START_RETRY_SECONDS // 60} 分钟内会接着再试")
+            # 只要机器人回了话就等着报「读条结束」：没开盘多半是队友的插件先开了，他的插件要是半路关了就靠这边报；
+            # 已经在打的局也报（马上带着现在的秒数报一次）——上一次通知其实发到了、只是回应超时，或者插件是打到一半重开的，
+            # 那一盘还在等这句话。机器人对没在等的盘什么都不改，多报无害
+            self.watch_loading(game_id, payload["platform"], opened=bool(opened and payload.get("reports_live")))
+            return not again
         except HttpError as e:
             if e.status == 404:
                 logger.debug("机器人版本还不支持开局通知")
@@ -2278,60 +2378,109 @@ class Companion:
     # 开局通知在读条界面就发了，机器人只能从那一刻数 2 分钟，有人读条特别慢的局，还没开打下注就截止了。
     # 海克斯助手里也有一段等读条结束的（AramAssistant._prepare_game），但它只在大乱斗、开着助手时才跑，赌局什么模式都有，
     # 所以这里单独等。那边「连续问不到就当作读条结束」是猜的，这里不报：机器人自己有最晚的截止时间
-    def watch_loading(self, game_id: int, platform: str) -> None:
-        """开始在后台等这一局读条结束。同一局已经在等、或者已经报过了，就什么都不做（客户端断开重连会再发一次开局通知）"""
-        if self.loading_game == game_id or self.live_reported == game_id:
-            return
-        self.loading_game = game_id
+    def watch_loading(self, game_id: int, platform: str, opened: bool = False) -> None:
+        """开始在后台等这一局读条结束。同一局已经在等、或者已经报过了，就什么都不做（客户端断开重连会再发一次开局通知）。
+        opened：这次通知刚开出一盘「等读条结束」的。重发的通知有可能赶在「读条结束」报完以后才开出盘，那次报的它没赶上，要再报一次"""
+        with self._live_lock:
+            if opened:
+                self.live_due = game_id             # 正在报的那条线报完会看这个（见 _report_live）
+                if self.live_reported == game_id:
+                    self.live_reported = None
+            if self.loading_game == game_id or self.live_reported == game_id:
+                return
+            self.loading_game = game_id
         threading.Thread(target=self._watch_loading, args=(self.lcu, game_id, platform), daemon=True, name="game-live").start()
 
     def _watch_loading(self, lcu, game_id: int, platform: str) -> None:
         # lcu 用开始等的那时候的：客户端中途断开（有人设了「对局时关闭客户端」）不影响，问的是游戏自己的接口和日志
+        released = False
         try:
             game_log, deadline = GameLog(lcu, game_id), time.time() + GAME_LIVE_WATCH_MAX
             while self.loading_game == game_id and time.time() < deadline:
                 seconds = live_clock(lcu)
                 # 接口有回应、但时间停在 0：自己加载完了，还在等别人，不算
                 if (seconds is not None and seconds >= ARAM_LOADED_AT) or game_log.started():
-                    self._report_live(lcu, game_id, platform, seconds)
+                    if seconds is None:
+                        seconds = game_log.age()    # 接口问不到：可能早就开打了（插件中途重开的），日志里看得出过了多久
+                    released = self._report_live(lcu, game_id, platform, seconds)
                     return
                 time.sleep(GAME_LIVE_POLL)
         except Exception as e:
             logger.debug(f"等读条结束时出错: {e}")
         finally:
-            if self.loading_game == game_id:
-                self.loading_game = None
+            with self._live_lock:
+                if not released and self.loading_game == game_id:
+                    self.loading_game = None
 
-    def _report_live(self, lcu, game_id: int, platform: str, seconds: float | None) -> None:
-        """告诉机器人读条结束了。seconds：游戏里过了几秒，None = 只从日志知道开始了（机器人当成刚开始）"""
-        seen_at = time.time()
-        for attempt in range(len(GAME_LIVE_RETRY_WAITS) + 1):
+    def _report_live(self, lcu, game_id: int, platform: str, seconds: float | None) -> bool:
+        """告诉机器人读条结束了。seconds：游戏里过了几秒，None = 只从日志知道开始了（机器人当成刚开始）。
+        返回 True = 报成了，loading_game 已经在这里放开"""
+        seen_at, base = time.time(), seconds or 0.0
+        waits, attempt = iter(GAME_LIVE_RETRY_WAITS), 0
+        while True:
             if attempt:
-                time.sleep(GAME_LIVE_RETRY_WAITS[attempt - 1])
+                wait = next(waits, None)
+                if wait is None:
+                    break
+                time.sleep(wait)
                 if self.loading_game != game_id:
-                    return                              # 已经打完了 / 换了一局
+                    return False                        # 已经打完了 / 换了一局
                 seconds = live_clock(lcu)               # 隔了一会儿，时间要重新问
                 if seconds is None:
-                    seconds = time.time() - seen_at     # 问不到：至少已经过了这么久，不能再说是刚开始
+                    seconds = base + time.time() - seen_at     # 问不到：至少已经过了这么久，不能再说是刚开始
+            attempt += 1
+            with self._live_lock:
+                if self.live_due == game_id:
+                    self.live_due = None                # 从这里往后才开出来的盘，这一次报的它可能赶不上
             try:
                 resp = self.bot.post_game_live({"game_id": game_id, "platform": platform,
                                                 "game_time": None if seconds is None else round(seconds, 1)})
             except HttpError as e:
                 if e.status < 500 and e.status != 429:
                     logger.debug(f"告诉机器人读条结束: {e}")      # 404 = 机器人还没更新；别的再报也一样
-                    return
-                logger.debug(f"告诉机器人读条结束失败（第 {attempt + 1} 次）: {e}")
+                    return False
+                logger.debug(f"告诉机器人读条结束失败（第 {attempt} 次）: {e}")
             except Exception as e:
-                logger.debug(f"告诉机器人读条结束失败（第 {attempt + 1} 次）: {e}")
+                logger.debug(f"告诉机器人读条结束失败（第 {attempt} 次）: {e}")
             else:
-                self.live_reported = game_id
                 updated = [str(g) for g in resp.get("updated") or []]
                 if updated:
                     logger.info(f"读条结束，已告诉机器人（{', '.join(updated)} 的赌局从现在起算截止时间）")
                 else:
                     logger.debug("读条结束，已告诉机器人（没有要改的赌局）")
-                return
+                with self._live_lock:
+                    if self.live_due != game_id:
+                        self.live_reported = game_id
+                        if self.loading_game == game_id:
+                            self.loading_game = None
+                        return True
+                logger.debug("报的时候又开出一盘，再报一次")
         logger.info("读条结束，但没能告诉机器人，这局下注按机器人预留的时间截止")
+        return False
+
+    def send_scout(self, game_id: int, payload: dict) -> dict | None:
+        """把查好的开局情报发给机器人。机器人那一下没响应（在重启）就隔一会儿再发，战绩不用重查；
+        这局打完了、或者游戏里已经过了 SCOUT_MAX_GAME_TIME 秒就算了，返回 None"""
+        first, sent_at = payload.get("game_time"), time.time()
+        for attempt in range(len(SCOUT_RETRY_WAITS) + 1):
+            if attempt:
+                time.sleep(SCOUT_RETRY_WAITS[attempt - 1])
+                if self.current_game_id != game_id:
+                    return None
+                seconds = self.live_game_time()
+                if seconds is None and first:
+                    seconds = first + time.time() - sent_at       # 问不到：至少又过了这么久
+                if seconds is not None and seconds > SCOUT_MAX_GAME_TIME:
+                    logger.info("开局情报：没发出去，游戏已经开打一阵了，这局不发了")
+                    return None
+                payload["game_time"] = seconds
+            try:
+                return self.bot.post_scout(payload)
+            except Exception as e:
+                last = attempt == len(SCOUT_RETRY_WAITS)
+                if last or (isinstance(e, HttpError) and e.status < 500 and e.status != 429):
+                    raise                                         # 404 和别的 4xx：再发也一样
+                logger.debug(f"开局情报发送失败（第 {attempt + 1} 次），过一会儿再发: {e}")
 
     def scout_enemies(self, game_id: int, start_payload: dict, players: list[dict]) -> None:
         """开局情报：对面每个人最近 20 局（直连查不了、让客户端代查时是 10 局）的原始数据交给机器人，谁是大哥、谁开黑由机器人算（改算法不用发新版插件）。
@@ -2406,7 +2555,9 @@ class Companion:
             payload = {k: start_payload.get(k) for k in ("companion_version", "game_id", "platform", "game_name",
                                                          "tag_line", "game_mode", "queue_id", "game_time", "team_sizes")}
             payload["enemies"] = scouted
-            resp = self.bot.post_scout(payload)
+            resp = self.send_scout(game_id, payload)
+            if resp is None:
+                return
             if resp.get("ignored"):
                 logger.info(f"开局情报：机器人没有播（{resp['ignored']}）")
             else:
@@ -2435,13 +2586,41 @@ class Companion:
                 if not new_token:
                     logger.warning("没有输入新令牌，接下来的上报会先排队，5 分钟后再问一次（这期间粘贴进来的也算数）。")
                     return False
-            self.config["token"] = new_token
-            self.save()
-            self.bot.headers = {"Authorization": f"Bearer {new_token}"}
-            logger.info("令牌已更新。")
+            self.use_token(new_token)
             return True
         finally:
             self._reauth_lock.release()
+
+    def use_token(self, new_token: str) -> None:
+        """换成新令牌：存起来，之后的请求都用它，再看看现在登录的号是不是它的"""
+        self.config["token"] = new_token
+        self.save()
+        self.bot.headers = {"Authorization": f"Bearer {new_token}"}
+        logger.info("令牌已更新。")
+        self.next_retry_check = 0.0                 # 因为令牌不对排着的战绩：马上补报
+        self.recheck_binding()
+
+    def try_token(self, new_token: str) -> tuple[bool, str]:
+        """窗口上「换令牌」：先拿新令牌问一次机器人，认了才换上。返回 (换没换, 跟玩家说的话)。要等机器人，别在窗口那条线上调"""
+        new_token = str(new_token or "").strip()
+        if not new_token:
+            return False, "还没有粘贴令牌"
+        if not re.fullmatch(r"[\x21-\x7e]+", new_token):
+            return False, "这不像是令牌：里面有空格或者中文。只复制令牌那一串"
+        if new_token == self.config.get("token"):
+            return False, "这就是现在用着的令牌。要用你自己的 Discord 账号重新拿"
+        try:
+            BotAPI(self.bot.server, new_token).ping()
+        except HttpError as e:
+            if e.status == 401:
+                return False, "机器人不认这个令牌，看看是不是没复制全"
+            logger.debug(f"换令牌：机器人回 {e}")
+            return False, "机器人现在答不了，令牌先没换，过一会儿再试"
+        except Exception as e:
+            logger.debug(f"换令牌：没连上机器人（{_why(e)}）")
+            return False, "没连上机器人，令牌先没换，过一会儿再试"
+        self.use_token(new_token)
+        return True, "令牌换好了"
 
     def save(self) -> bool:
         """存配置；存不上（磁盘满、文件被占着）只记一行，不往外抛：内存里的还是对的，下次存的时候一起写进去。
@@ -2459,7 +2638,11 @@ class Companion:
 
     def mark_sent(self, game_id: int, puuid: str | None = None) -> None:
         puuid = puuid or self.summoner.get("puuid", "")     # 补报时可能已经换了账号登录，要记到打这局的那个账号名下
-        self.config["last_game_ids"][puuid] = game_id
+        # last_game_ids 是「战绩列表看到哪一局了」，平时由 check_new_game 往前推。这里不往前推：以前报完一局就把它推到这局，
+        # 比它早、关着插件时打完的局就再也不报了。只在比记着的还小时跟着改（换了大区，编号从头算）
+        last = self.config["last_game_ids"].get(puuid)
+        if not isinstance(last, int) or game_id < last:
+            self.config["last_game_ids"][puuid] = game_id
         sent = self.config["sent_game_ids"]
         if game_id not in sent:
             sent.append(game_id)
@@ -2493,7 +2676,7 @@ class Companion:
     def check_new_game(self) -> None:
         """两条路径找新比赛：
         1) 打完的对局 gameId（来自 gameflow session）直接查 /games/{gameId}，最快最可靠
-        2) 战绩列表最新一场（覆盖插件启动前就已经结束的比赛）"""
+        2) 战绩列表最近几场（覆盖插件启动前就已经结束的比赛）"""
         assert self.lcu is not None
         # 路径 1
         for game_id in list(self.pending_game_ids):
@@ -2519,7 +2702,7 @@ class Companion:
 
         # 路径 2
         try:
-            summary, platform = self.lcu.latest_match_summary()
+            games, platform = self.lcu.recent_matches()
         except HttpError as e:
             logger.debug(f"战绩列表暂不可用 ({e.status})")
             return
@@ -2528,52 +2711,93 @@ class Companion:
                 raise
             logger.debug("战绩列表这次没等到（客户端忙），下次再问")     # 只是慢，不是客户端关了：别当成断开
             return
-        if not summary:
+        games = [g for g in games or [] if isinstance(g, dict) and isinstance(g.get("gameId"), int)]
+        if not games:
             return
-        game_id = summary.get("gameId")
-        if not isinstance(game_id, int):
-            return
-        platform = (summary.get("platformId") or platform or "").upper()
+        self._check_history(games, str(platform or ""))
+
+    def _check_history(self, games: list, platform: str) -> None:
+        """战绩列表（最新的在前）里有没有还没报的：最新的一局，加上关着插件时打完的最多 BACKLOG_GAMES 局，从旧到新报。
+        以前只看最新一局：快输时关掉插件、再开着插件打下一局，前面那局就永远不报了"""
         puuid = self.summoner.get("puuid", "")
-        last_id = self.config["last_game_ids"].get(puuid)
+        seen = self.config["last_game_ids"]
+        last_id, newest = seen.get(puuid), games[0]
 
-        if not self.send_latest_once:
-            if (game_id == last_id or self.already_sent(game_id) or game_id == self.current_game_id
-                    or game_id in self.retry_uploads or game_id in self.pending_game_ids):   # 路径 1 还在等它的赛后统计
-                return
-            if last_id is None:
-                # 第一次运行：以当前最新一场为基线，不重复上报旧比赛
-                self.config["last_game_ids"][puuid] = game_id
-                self.save()
-                logger.info(f"以比赛 {platform}_{game_id} 为基线，之后的新比赛会自动上报。")
-                return
-            # 「和上次不一样」不等于「比上次新」。斗魂竞技场这类模式不进战绩列表（或列表还没刷新），
-            # 打完一局竞技场后，列表里的最新一场还是很久以前的那场，以前会被当成新比赛报上去。
-            # 同一个大区里 gameId 是递增的：比上次的小，就一定不是新比赛
-            if isinstance(last_id, int) and game_id < last_id:
-                logger.debug(f"战绩列表最新一场 {game_id} 比已上报的 {last_id} 还旧，跳过")
-                return
-            # 隔了很久才开插件：那场比赛早就过去了，别再进语音念一遍，只记成基线
-            created = summary.get("gameCreation")
-            if isinstance(created, (int, float)) and created > 0 and \
-                    time.time() - created / 1000 > STALE_HISTORY_SECONDS:
-                self.config["last_game_ids"][puuid] = game_id
-                self.save()
-                logger.info(f"比赛 {platform}_{game_id} 是 {int((time.time() - created / 1000) // 3600)} 小时前的，"
-                            f"不再补报，以它为新基线。")
-                return
-        self.send_latest_once = False
+        def full_id(g: dict) -> str:
+            return f"{(g.get('platformId') or platform or '').upper()}_{g['gameId']}"
 
-        logger.info(f"发现新比赛 {platform}_{game_id}（{summary.get('gameMode')} / queue {summary.get('queueId')}），获取详情...")
+        if self.send_latest_once:
+            self.send_latest_once = False
+            self._send_from_list(newest, full_id(newest), puuid)
+            return
+        if last_id is None:
+            # 第一次运行：以当前最新一场为基线，不重复上报旧比赛
+            seen[puuid] = newest["gameId"]
+            self.save()
+            logger.info(f"以比赛 {full_id(newest)} 为基线，之后的新比赛会自动上报。")
+            return
+        # 「和上次不一样」不等于「比上次新」。斗魂竞技场这类模式不进战绩列表（或列表还没刷新），
+        # 打完一局竞技场后，列表里的最新一场还是很久以前的那场，以前会被当成新比赛报上去。
+        # 同一个大区里 gameId 是递增的：不比上次的大，就一定不是新比赛
+        fresh = [g for g in games if not isinstance(last_id, int) or g["gameId"] > last_id]
+        if not fresh:
+            if newest["gameId"] != last_id:
+                logger.debug(f"战绩列表最新一场 {newest['gameId']} 比已经看过的 {last_id} 还旧，跳过")
+            return
+
+        def busy(gid: int) -> bool:                 # 别的地方正管着：正在打、等战绩生成、排着补报
+            return gid == self.current_game_id or gid in self.pending_game_ids or gid in self.retry_uploads
+
+        todo, stale = [], None
+        for g in fresh:
+            gid, created = g["gameId"], g.get("gameCreation")
+            if self.already_sent(gid) or busy(gid) or (puuid, gid) in self.not_mine:
+                continue
+            # 隔了很久才开插件：那场比赛早就过去了，别再进语音念一遍
+            if isinstance(created, (int, float)) and created > 0 and time.time() - created / 1000 > STALE_HISTORY_SECONDS:
+                stale = stale or g
+                continue
+            todo.append(g)
+        if stale is newest:
+            logger.info(f"比赛 {full_id(newest)} 是 {int((time.time() - newest['gameCreation'] / 1000) // 3600)} 小时前的，"
+                        f"不再补报，以它为新基线。")
+        todo.sort(key=lambda g: g["gameId"])
+        todo = todo[-(BACKLOG_GAMES + (1 if newest in todo else 0)):]
+        if len(todo) > 1 or (todo and todo[0] is not newest):
+            logger.info(f"有 {sum(1 for g in todo if g is not newest)} 局是关着插件时打完的，一起补报")
+        # 看到哪儿了，先推到要报的第一局前面（更早的不管了），报完再往后推：中途出错也只会重看没报的
+        self._history_seen(puuid, min([g["gameId"] for g in todo] + [g["gameId"] for g in fresh if busy(g["gameId"])]
+                                      + [max(g["gameId"] for g in fresh) + 1]) - 1)
+        for g in todo:
+            self._send_from_list(g, full_id(g), puuid)
+        left = [g["gameId"] for g in fresh if busy(g["gameId"])]
+        left += [g["gameId"] for g in todo if not self.already_sent(g["gameId"]) and (puuid, g["gameId"]) not in self.not_mine]
+        self._history_seen(puuid, min(left + [max(g["gameId"] for g in fresh) + 1]) - 1)
+
+    def _history_seen(self, puuid: str, game_id: int) -> None:
+        """这个号的战绩列表看到 game_id 为止了。只往前推"""
+        last = self.config["last_game_ids"].get(puuid)
+        if not isinstance(last, int) or game_id > last:
+            self.config["last_game_ids"][puuid] = game_id
+            self.save()
+
+    def _send_from_list(self, summary: dict, full_id: str, puuid: str) -> None:
+        game_id = summary["gameId"]
+        logger.info(f"发现新比赛 {full_id}（{summary.get('gameMode')} / queue {summary.get('queueId')}），获取详情...")
         if game_id not in self.eog_cache:
             self.collect_eog()   # 插件启动前刚打完的那局，结算数据可能还在
-        game = self.lcu.game_details(game_id)
+        try:
+            game = self.lcu.game_details(game_id)
+        except HttpError as e:
+            logger.debug(f"比赛 {game_id} 详情暂时查不到 ({e.status})")
+            return
         if not game.get("participantIdentities"):
             logger.warning("比赛详情尚不完整，稍后重试。")
             return
-        self.send_game(game, platform)
+        self.send_game(game, full_id.rsplit("_", 1)[0], puuid)
 
-    def send_game(self, game: dict, platform: str) -> None:
+    def send_game(self, game: dict, platform: str, puuid: str = "") -> None:
+        """puuid：打这局的是哪个号；没给就用开局时记下的那个（打完马上换号登录的话，现在登录的不是他）"""
         game_id = game["gameId"]
         platform = (platform or game.get("platformId") or "").upper()
         match_id = f"{platform}_{game_id}"
@@ -2583,7 +2807,7 @@ class Companion:
         payload = {
             "protocol": PROTOCOL_VERSION,
             "companion_version": VERSION,
-            "puuid": self.summoner.get("puuid", ""),
+            "puuid": puuid or self.game_owner.get(game_id) or self.summoner.get("puuid", ""),
             "platformId": platform,
             "game": game,
             "champions": self.champions,
@@ -2594,10 +2818,18 @@ class Companion:
             dump.parent.mkdir(parents=True, exist_ok=True)
             dump.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
             logger.info(f"已保存比赛数据到 {dump}")
-        outcome = self.upload(payload, match_id)
-        if outcome == "unauthorized" and self.reauthorize():
+        if time.time() < self.bot_down_until:
+            outcome = "down"                        # 刚刚才等过它一次：直接排队，别每局都再等 60 秒
+        else:
             outcome = self.upload(payload, match_id)
-        if outcome == "retry":
+            if outcome == "unauthorized" and self.reauthorize():
+                outcome = self.upload(payload, match_id)
+        if outcome == "partial":
+            # 绑在好几个服务器的人：收下的那边已经在播了，别的服务器等他进语音。照样排着，但不算「没报完」（见 update_due）
+            self.partial_ids.add(game_id)
+            self.retry_uploads[game_id] = (payload, match_id, time.time() + RETRY_WINDOW_SECONDS)
+            logger.info(f"比赛 {match_id} 已经报上去了；你还绑在别的服务器，{RETRY_WINDOW_SECONDS // 60} 分钟内进那边的语音会自动补播。")
+        elif outcome == "retry":
             # 还没进语音频道: 30 分钟内每分钟重试一次，进了语音就会补播
             self.retry_uploads[game_id] = (payload, match_id, time.time() + RETRY_WINDOW_SECONDS)
             logger.info(f"比赛 {match_id} 暂未播报（不在语音频道），{RETRY_WINDOW_SECONDS // 60} 分钟内进语音频道会自动补报。")
@@ -2611,7 +2843,10 @@ class Companion:
             # 机器人暂时判断不了（刚重启、数据库或 Riot 接口不通）：原因 upload 里已经说了
             self.retry_uploads[game_id] = (payload, match_id, time.time() + FAIL_RETRY_WINDOW_SECONDS)
             logger.info(f"比赛 {match_id} 先排着，{FAIL_RETRY_WINDOW_SECONDS // 3600} 小时内机器人缓过来会自动补报。")
-        elif outcome is False:
+        elif outcome == "not_mine":
+            # 不记成已上报：打这局的号下次登录时，战绩列表那条路会再报
+            self.not_mine.add((payload["puuid"], game_id))
+        elif outcome in (False, "down"):
             # 机器人没响应（重启 / 网络）：不在这里睡着等，进补报队列，2 小时内每分钟试一次
             self.retry_uploads[game_id] = (payload, match_id, time.time() + FAIL_RETRY_WINDOW_SECONDS)
             logger.warning(f"比赛 {match_id} 暂时发不出去，{FAIL_RETRY_WINDOW_SECONDS // 3600} 小时内会自动重试。")
@@ -2621,32 +2856,55 @@ class Companion:
     def process_retries(self) -> None:
         if not self.retry_uploads or time.time() < self.next_retry_check:
             return
-        self.next_retry_check = time.time() + RETRY_INTERVAL_SECONDS
+        try:
+            self._process_retries()
+        finally:
+            self.next_retry_check = time.time() + RETRY_INTERVAL_SECONDS      # 从这一轮结束算起：机器人慢的时候不会一轮接一轮
+
+    def _process_retries(self) -> None:
         for game_id, (payload, match_id, deadline) in list(self.retry_uploads.items()):
             if time.time() > deadline:
-                logger.info(f"比赛 {match_id} 超过补报时限，放弃。")
-                self.retry_uploads.pop(game_id, None)
+                if game_id not in self.partial_ids:
+                    logger.info(f"比赛 {match_id} 超过补报时限，放弃。")
+                self._retry_done(game_id)
                 self.mark_sent(game_id, payload.get("puuid"))     # 记在打这局的那个号名下（现在登录的可能已经是另一个号）
-                continue
+        for game_id, (payload, match_id, deadline) in list(self.retry_uploads.items()):
             outcome = self.upload(payload, match_id, quiet=True)
             if outcome == "unauthorized":
                 if not self.reauthorize():
                     continue          # 没给新令牌：留在补报队列里下次再试
                 outcome = self.upload(payload, match_id, quiet=True)
-            if outcome in ("retry", "busy", "unauthorized"):
-                continue          # 还不在语音 / 机器人还判断不了 / 新令牌也被拒：留在队列里下次再试
-            if outcome is False:
-                continue          # 这次没发出去（机器人重启 / 网络）：留在队列里下次再试，到期再放弃
-            self.retry_uploads.pop(game_id, None)
-            self.mark_sent(game_id, payload.get("puuid"))
+            if outcome == "partial":
+                self.partial_ids.add(game_id)
+            if outcome == "down":
+                # 机器人连不上 / 不回应：后面的也一样，这一轮不试了（主循环还要看有没有开新的一局）。
+                # 这局挪到最后，免得每一轮都卡在它上面
+                self.retry_uploads[game_id] = self.retry_uploads.pop(game_id)
+                return
+            if outcome in ("retry", "partial", "busy", "unauthorized", False):
+                continue          # 还不在语音 / 机器人还判断不了 / 新令牌也被拒 / 机器人出错：留在队列里下次再试，到期再放弃
+            self._retry_done(game_id)
+            if outcome == "not_mine":
+                self.not_mine.add((payload.get("puuid"), game_id))
+            else:
+                self.mark_sent(game_id, payload.get("puuid"))
+
+    def _retry_done(self, game_id: int) -> None:
+        self.retry_uploads.pop(game_id, None)
+        self.partial_ids.discard(game_id)
 
     def upload(self, payload: dict, match_id: str, quiet: bool = False):
-        """返回 True=已完成, "retry"=机器人因不在语音频道跳过, "busy"=机器人暂时判断不了（503）,
-        "unauthorized"=令牌被拒, False=失败"""
-        for attempt in range(1, 3):
+        """返回 True=已完成, "retry"=机器人因不在语音频道跳过, "partial"=有的服务器收下了、别的还没进语音,
+        "busy"=机器人暂时判断不了（503）, "unauthorized"=令牌被拒, "not_mine"=这个号不在这局里,
+        "down"=机器人连不上或者一直不回应, False=机器人出错。
+        quiet：补报。只试一次、等得也短——这里等着的时候主循环看不到新开的一局"""
+        tries = 1 if quiet else 2
+        for attempt in range(1, tries + 1):
+            down = False
             try:
-                resp = self.bot.post_match(payload)
+                resp = self.bot.post_match(payload, timeout=RETRY_POST_TIMEOUT) if quiet else self.bot.post_match(payload)
             except HttpError as e:
+                self.bot_down_until = 0.0
                 if e.status == 401:
                     return "unauthorized"
                 if e.status == 422:
@@ -2661,13 +2919,20 @@ class Companion:
                     return "busy"
                 logger.warning(f"上报失败（第 {attempt} 次）: {e}")
             except Exception as e:
+                down = True
                 logger.warning(f"上报失败（第 {attempt} 次）: {e}")
+                if _timed_out(e):
+                    break         # 已经等满一次了，不再等第二次：交给补报队列
             else:
+                self.bot_down_until = 0.0
+                if self.account_issue and resp.get("guilds"):
+                    self.recheck_binding()        # 收下了 = 这个号绑着：红字该收起来了
                 return self.report(resp, match_id, quiet)
-            if attempt < 2:
+            if attempt < tries:
                 time.sleep(2)     # 只快速重试一次；再不行就交给补报队列，别在这里睡几十秒不看对局
-            else:
-                break
+        if down:
+            self.bot_down_until = time.time() + RETRY_INTERVAL_SECONDS
+            return "down"
         return False
 
     @staticmethod
@@ -2679,8 +2944,8 @@ class Companion:
             logger.info(f"机器人忽略了 {match_id}（模式 {mode}/{queue} 不在播报范围内）")
             return True
         if status == "puuid_not_in_match":
-            logger.warning(f"机器人：当前账号不在比赛 {match_id} 里？已跳过。")
-            return True
+            logger.warning(f"机器人：上报的账号不在比赛 {match_id} 里，先跳过；打这局的号下次登录时会再报。")
+            return "not_mine"
         guilds = resp.get("guilds") or []
         if not guilds:
             logger.info(f"机器人已接收 {match_id}，但没有需要播报的服务器。")
@@ -2702,13 +2967,21 @@ class Companion:
         if any(s in ("accepted", "broadcast") for s in statuses):
             count_broadcast()
         if statuses and any(s == "not_in_voice" for s in statuses):
-            return "retry"        # 有一个服务器还没进语音就继续补报；已经播过的服务器会回 already_processed，无害
+            # 有一个服务器还没进语音就继续补报；已经播过的服务器会回 already_processed，无害
+            return "partial" if any(s in ("accepted", "broadcast", "already_processed") for s in statuses) else "retry"
         return True
 
-    # --- 让位（见 ensure_elevated）：普通权限的自己退出前把没报完的战绩交给管理员身份的自己 ---
+    # --- 让位：退出前把没报完的战绩交给接班的自己——拿到管理员权限时另开的那个（见 ensure_elevated），或者更新后重启的新版本 ---
+    def hand_over(self) -> None:
+        """更新后的新版本已经开出来了，这个进程马上退出：没报完的存下来给它。它刚启动的 HANDOVER_WATCH_SECONDS 秒里一直会来看"""
+        try:
+            self.save_handover()
+        except Exception as e:
+            logger.debug(f"退出前存战绩出错: {e}")
+
     def save_handover(self) -> int:
         """把只在内存里、退出就丢的东西存下来：配置、补报队列、还在等战绩的对局（连同已经拿到的赛后统计）。
-        在申请权限的那条线上调用，主循环可能正在改这些表，所以每样都先抄一份再用。返回存了几局"""
+        申请权限时是在另一条线上调用的，主循环可能正在改这些表，所以每样都先抄一份再用。返回存了几局"""
         try:
             save_config(self.config)                # 窗口上的开关是「先改内存、后台再存」
         except Exception:
@@ -2719,7 +2992,10 @@ class Companion:
         if not retries and not pending:
             return 0
         eog_cache = dict(self.eog_cache)
-        data = {"saved_at": time.time(), "version": VERSION, "retries": retries, "pending": pending,
+        owner = dict(self.game_owner)
+        data = {"saved_at": time.time(), "version": VERSION, "retries": retries,
+                "partial": [g for g in list(self.partial_ids) if str(g) in retries],
+                "pending": [[g, owner.get(g, "")] for g in pending],      # v1.17.6 及以前只有编号，没有是哪个号打的
                 "eog_cache": {str(g): eog_cache[g] for g in pending if g in eog_cache},
                 "post_game_deadline": self.post_game_deadline, "eog_wait_until": self.eog_wait_until}
         tmp = HANDOVER_PATH.with_suffix(".json.tmp")  # 管理员身份的那个用的是同一个文件夹（提权时带过去的，见 carry_args）
@@ -2728,7 +3004,7 @@ class Companion:
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, HANDOVER_PATH)
-        logger.info(f"还有 {len(retries) + len(pending)} 局战绩没报完，已经交给管理员身份的那个接着报")
+        logger.info(f"还有 {len(retries) + len(pending)} 局战绩没报完，已经存下来，由重新打开的插件接着报")
         return len(retries) + len(pending)
 
     def take_handover(self) -> int:
@@ -2757,10 +3033,15 @@ class Companion:
                 continue
             if deadline > now and not self.already_sent(game_id) and game_id not in self.retry_uploads:
                 self.retry_uploads[game_id] = (payload, match_id, deadline)
+                if game_id in (data.get("partial") or []):
+                    self.partial_ids.add(game_id)
                 self.next_retry_check = 0.0
                 taken += 1
         if now - float(data.get("saved_at") or 0) <= POST_GAME_WINDOW_SECONDS:    # 太久以前留下的：等战绩的那几局早过了时限
-            for g in data.get("pending") or []:
+            for item in data.get("pending") or []:
+                g, puuid = item if isinstance(item, list) and len(item) == 2 else (item, "")
+                if puuid and isinstance(g, int):
+                    self.game_owner.setdefault(g, str(puuid))
                 if not isinstance(g, int) or self.already_sent(g) or g in self.pending_game_ids or g in self.retry_uploads:
                     continue
                 self.pending_game_ids.append(g)
@@ -2773,14 +3054,15 @@ class Companion:
                 self.eog_wait_until = max(self.eog_wait_until, float(data.get("eog_wait_until") or 0))
                 self.next_history_check = 0.0
         if taken:
-            logger.info(f"接手了 {taken} 局没报完的战绩（普通权限的那个插件退出前留下的），接着报")
+            logger.info(f"接手了 {taken} 局没报完的战绩（上一个插件退出前留下的），接着报")
         return taken
 
     def update_due(self, now: float, phase: str) -> bool:
         """现在该不该去看有没有新版本。两个时机：刚打完一局（战绩报完以后），或者闲着满了 UPDATE_CHECK_SECONDS。
         忙的时候不看——更新要重启插件：选人时侧栏会没掉，对局中标注会没掉；战绩还没报完的话重启会把它丢了。
         排队时可以更新，但开着「自动接受对局」的人不行（重启那几秒正好排到就接不上了）"""
-        if phase in UPDATE_BUSY_PHASES or self.pending_game_ids or self.retry_uploads:
+        # 只差别的服务器没进语音的（partial_ids）不算没报完：绑在好几个服务器的人连着打，这种局一直有，以前一晚上都不更新
+        if phase in UPDATE_BUSY_PHASES or self.pending_game_ids or any(g not in self.partial_ids for g in self.retry_uploads):
             return False
         if elevation_pending():
             return False                # 管理员权限的确认框还挂着：先不看，也不把这次机会用掉，等它有了结果马上看
@@ -2827,6 +3109,7 @@ class Companion:
                     if self.update_due(now, ""):
                         self.next_update_check, self.update_after_game = now + UPDATE_CHECK_SECONDS, False
                         if check_for_update(not self.args.no_update, self.bot):
+                            self.hand_over()
                             return
                     time.sleep(10)
                     continue
@@ -2846,6 +3129,9 @@ class Companion:
                 time.sleep(5)
                 continue
 
+            if self.account_issue and now >= self.next_binding_check:
+                self.recheck_binding()          # 红字挂着：看看是不是已经去 Discord 绑好了
+
             if phase in IN_GAME_PHASES:
                 self.lcu.hold_own_list()        # 对局中也不让客户端查自己的战绩列表：它记 5 分钟，快打完时查的那份会盖住新的一局
             if phase in IN_GAME_PHASES and self.current_game_id is None:
@@ -2853,11 +3139,15 @@ class Companion:
                     self.current_game_id = self.lcu.current_game_id()
                     if self.current_game_id:
                         logger.info(f"对局进行中: gameId {self.current_game_id}")
+                        if self.summoner.get("puuid"):
+                            self.game_owner[self.current_game_id] = self.summoner["puuid"]
+                            for old in list(self.game_owner)[:-30]:
+                                self.game_owner.pop(old, None)
                         # last_phase 是 None（插件刚起来）或本来就在对局里 = 中途接上的，不是亲眼看到开局
                         seen_start = self.last_phase is not None and self.last_phase not in IN_GAME_PHASES
                         self.start_retry = None
                         if not self.notify_game_start(self.current_game_id, seen_start):
-                            # 这一下没发出去（客户端读条时忙、机器人正好在重启）：以前就算了，这局不开盘、也不对黑名单。
+                            # 这一下没发出去（客户端读条时忙、机器人正好在重启），或者人还没进语音：以前就算了，这局不开盘、也不对黑名单。
                             # 现在接下来几分钟里隔一会儿再发，直到发出去；开盘开不开由机器人按游戏内时间定
                             self.start_retry = (self.current_game_id, seen_start, now + START_RETRY_SECONDS,
                                                 now + START_RETRY_EVERY)
@@ -2868,7 +3158,7 @@ class Companion:
                 if gid != self.current_game_id or phase not in IN_GAME_PHASES or now > until:
                     self.start_retry = None
                 elif now >= at:
-                    logger.info("再发一次开局通知…")
+                    logger.debug("再发一次开局通知…")
                     ok = self.notify_game_start(gid, seen_start)
                     self.start_retry = None if ok else (gid, seen_start, until, time.time() + START_RETRY_EVERY)
 
@@ -2903,6 +3193,7 @@ class Companion:
             if self.update_due(now, phase):
                 self.next_update_check, self.update_after_game = now + UPDATE_CHECK_SECONDS, False
                 if check_for_update(not self.args.no_update, self.bot):
+                    self.hand_over()
                     return  # 已切换到新版本，本进程退出
 
             if now >= self.next_history_check:
@@ -2912,6 +3203,8 @@ class Companion:
                     if current.get("puuid") and current.get("puuid") != self.summoner.get("puuid"):
                         self.summoner = current
                         logger.info(f"账号已切换为 {current.get('gameName')}#{current.get('tagLine')}")
+                        self.account_issue = ""             # 那是上一个号的
+                        self.recheck_binding()
                     self.check_new_game()
                     self.process_retries()
                 except HttpError as e:
@@ -3873,7 +4166,8 @@ class AutoAccepter:
 # 找游戏窗口、标题位置的比例参考了 Nyx0ra/lol-aram-mayhem-hextech-helper（MIT）的 window_layout.py
 # ----------------------------------------------------------------------------
 ARAM_MODES = {"KIWI", "KIWI_JADE"}          # 海克斯大乱斗的模式名
-ARAM_QUEUES = {2400}
+ARAM_QUEUES = {2400, 2410, 3270}            # 和机器人那边认的一样（config.py 的 QUEUE_LABELS）。3270 在 OC1 实际见过
+ARAM_MODE_WAIT = 120                        # 客户端没给模式名、队列编号也不认识：每 5 秒再读一次，最多读这么久
 ARAM_HOTKEY_DEFAULT = "F6"
 ARAM_HOTKEYS = {f"F{n}": 0x6F + n for n in range(1, 13)}        # 配置文件里 aram_hotkey 可以改成 F1–F12
 # 三张卡的中线 ÷ 画面宽（按 16:9 的画面算）。标题在卡片里的高低，不同版本 / 分辨率下差着 1% 屏高左右
@@ -4653,6 +4947,19 @@ class GameLog:
             self.why = f"游戏的日志读不了（{_why(e)}）"
             return None
 
+    def age(self) -> float | None:
+        """日志里写的「游戏开始」离现在多少秒（游戏的接口问不到时间时用）。每行开头是日志建好以后过了几秒，
+        加上日志文件是什么时候建的，就是那一行写下的时刻。还没开始、算出来不像话都返回 None"""
+        try:
+            with open(self.path, "rb") as f:
+                line = next((ln for ln in f.read(GAME_LOG_READ_MAX).splitlines() if any(mark in ln for mark in GAME_LOG_STARTED)), b"")
+            info = os.stat(self.path)
+            born = getattr(info, "st_birthtime", None) or info.st_ctime         # Windows 上这两个都是文件建好的时间
+            seconds = time.time() - born - float(line.split(b"|", 1)[0])
+            return max(0.0, seconds) if -5 <= seconds < 7200 else None
+        except Exception:
+            return None
+
 
 def live_me(lcu) -> dict | None:
     """我现在的状态 {"level": 几级, "dead": 死没死（不知道是 None）}（游戏进程自己的接口，端口 2999）。问不到返回 None"""
@@ -4976,6 +5283,8 @@ class AramAssistant:
         self.events = queue.Queue()        # ("busy", layout) / ("cards", layout, [卡片]) / ("msg", layout, 文字) / ("clear",)
         self.info: dict = {}               # 这一局：game_id、模式、队列、我的英雄
         self.info_retry_at = 0.0
+        self.info_since = (None, 0.0)      # (哪一局, 第一次读是什么时候)：模式名一直是空的，读到 ARAM_MODE_WAIT 秒为止
+        self.mode_said = None              # 哪一局已经在日志里说过是不是海克斯大乱斗
         self.registered_vk = 0
         self.register_failed = ""          # 热键被别的程序占了：只提示一次
         self.last_press = 0.0
@@ -5016,6 +5325,8 @@ class AramAssistant:
         self.prefetched: set = set()       # 已经提前查过（或者正在查）的人
         self.prefetching = False
         self.prepared_game = None          # 已经为哪一局准备过读条数据（十人战绩、攻略）
+        self.prepared_mayhem = False       # ……准备的时候知道它是海克斯大乱斗了没有
+        self.pregame_data: dict = {}       # 这一局给窗口的读条数据（几条线一起往里填）
         self._icons: dict = {}             # 英雄编号 -> 头像图的原始内容（从本机客户端读的，一次开机每个英雄只读一回）
         self._icons_busy: set = set()      # 正在读的
         self._icons_retry: dict = {}       # 没读到的：英雄编号 -> 什么时候可以再试
@@ -5083,7 +5394,13 @@ class AramAssistant:
         game_id, lcu = c.current_game_id, c.lcu
         if not game_id or lcu is None:        # current_game_id 一进对局就有、对局结束 / 断开就清掉，不用再看阶段：
             return None                       # 阶段要等主循环发完开局通知才更新，那可能要好几秒
-        if self.info.get("game_id") == game_id and (self.info.get("champion_id") or time.time() < self.info_retry_at):
+        if self.info_since[0] != game_id:
+            self.info_since = (game_id, time.time())
+        waiting = time.time() - self.info_since[1] < ARAM_MODE_WAIT       # 模式名还是空的话，还等不等它
+        if self.info.get("game_id") == game_id and (
+                time.time() < self.info_retry_at
+                or self.info.get("champion_id") and (self.info.get("game_mode") or self.is_mayhem(self.info) or not waiting)):
+            self._say_mode(self.info, waiting)
             return self.info
         self.info_retry_at = time.time() + 5          # 没读到（客户端忙）就 5 秒后再读，别每轮都问
         info = {"game_id": game_id, "game_mode": "", "queue_id": None, "champion_id": 0, "teams": []}
@@ -5122,17 +5439,25 @@ class AramAssistant:
             info["champion_id"] = next((mb["champion_id"] for mb in members if mb["is_me"] and mb["champion_id"]), 0)
         except Exception as e:
             logger.debug(f"海克斯助手：读对局信息失败: {e}")
-        if info["game_mode"] or info["champion_id"] or self.info.get("game_id") != game_id:
-            fresh = self.info.get("game_id") != game_id
-            self.info = info
-            if fresh and self.enabled and self.is_mayhem(info):
-                logger.info(f"海克斯助手：这局是海克斯大乱斗，三选一时会自动标出推荐（游戏要用无边框模式；"
-                            f"没出来可以按 {self.hotkey_name}）")
-            elif fresh and self.enabled and (info["game_mode"] or info["queue_id"] is not None):
-                # 说清楚为什么这局没动静（自定义对局报上来的模式名可能和匹配的不一样，看这行就知道）
-                logger.info(f"海克斯助手：这局的模式是 {info['game_mode'] or '（空）'}、队列 {info['queue_id']}，"
-                            f"不是海克斯大乱斗，这局不启用")
+        if self.info.get("game_id") != game_id or (
+                (info["game_mode"] or info["champion_id"]) and (info["champion_id"] or not self.info.get("champion_id"))):
+            self.info = info                              # 再读的时候没读全（客户端忙）：留着原来那份
+        self._say_mode(self.info, waiting)
         return self.info
+
+    def _say_mode(self, info: dict, waiting: bool) -> None:
+        """日志里说一声这局是不是海克斯大乱斗，一局一次。模式名还是空的、还在等它的时候先不说「不启用」"""
+        if self.mode_said == info["game_id"] or not self.enabled:
+            return
+        if self.is_mayhem(info):
+            self.mode_said = info["game_id"]
+            logger.info(f"海克斯助手：这局是海克斯大乱斗，三选一时会自动标出推荐（游戏要用无边框模式；"
+                        f"没出来可以按 {self.hotkey_name}）")
+        elif info["game_mode"] or (info["queue_id"] is not None and not waiting):
+            # 说清楚为什么这局没动静（自定义对局报上来的模式名可能和匹配的不一样，看这行就知道）
+            self.mode_said = info["game_id"]
+            logger.info(f"海克斯助手：这局的模式是 {info['game_mode'] or '（空）'}、队列 {info['queue_id']}，"
+                        f"不是海克斯大乱斗，这局不启用")
 
     @staticmethod
     def is_mayhem(info: dict | None) -> bool:
@@ -5207,8 +5532,12 @@ class AramAssistant:
             threading.Thread(target=self._prefetch_team, args=(lcu,), daemon=True, name="aram-prefetch").start()
         info = self.game_info()
         if info and info.get("teams") and info.get("game_id") != self.prepared_game:
-            self.prepared_game = info["game_id"]
+            self.prepared_game, self.prepared_mayhem = info["game_id"], self.is_mayhem(info)
             threading.Thread(target=self._prepare_game, args=(lcu, dict(info)), daemon=True, name="aram-pregame").start()
+        elif info and info.get("game_id") == self.prepared_game and not self.prepared_mayhem and self.is_mayhem(info):
+            # 准备的时候客户端还没给模式名，现在知道是海克斯大乱斗了：把攻略和海克斯表补上（十人战绩、盯时钟的已经在跑）
+            self.prepared_mayhem = True
+            threading.Thread(target=self._prepare_game, args=(lcu, dict(info), True), daemon=True, name="aram-pregame2").start()
         elif not info and self.prepared_game is not None:
             self.prepared_game = None
             self.events.put(("pregame", None))
@@ -5415,10 +5744,11 @@ class AramAssistant:
         return name or (getattr(self.companion, "champions", None) or {}).get(str(champion_id), "")
 
     # --- 进入对局（读条）：十人战绩，海克斯大乱斗再加攻略卡和 AI 攻略 ---
-    def _prepare_game(self, lcu, info: dict) -> None:
+    def _prepare_game(self, lcu, info: dict, late: bool = False) -> None:
         """进对局（读条开始）时准备数据。十人战绩、攻略卡 + AI 攻略各用一条线同时去取，谁先好谁先显示；
         这条线自己留下来盯游戏里的时钟：一有时间了 = 读条结束（收掉读条界面上的战绩标签），
-        到 ARAM_PANEL_HIDE_AT 秒再收攻略侧栏"""
+        到 ARAM_PANEL_HIDE_AT 秒再收攻略侧栏。
+        late：这一局已经准备过一次、那时还不知道是海克斯大乱斗，这次只补攻略和海克斯表"""
         game_id, teams = info["game_id"], info.get("teams") or []
         mine = next((p["team"] for p in teams if p.get("is_me")), None)
         allies = [p["champion_id"] for p in teams if p["team"] == mine and p["champion_id"]]
@@ -5431,6 +5761,11 @@ class AramAssistant:
         # guide_failed：这局不会有 AI 建议（不写，或者没写成）——侧栏就不显示「AI 分析中」的占位条
         data = {"game_id": game_id, "mayhem": self.is_mayhem(info), "champion_id": info.get("champion_id"), "game_mode": info.get("game_mode") or ("KIWI" if self.is_mayhem(info) else ""),
                 "players": None, "card": None, "guide": None, "guide_failed": not want_guide}
+        if late and self.pregame_data.get("game_id") == game_id:
+            shared = self.pregame_data              # 接着用上次那份：十人战绩可能已经在里面、或者还在往里填
+            shared.update({k: data[k] for k in ("mayhem", "champion_id", "game_mode", "guide_failed")})
+            data = shared
+        self.pregame_data = data
 
         def publish():
             if self.prepared_game == game_id:         # 这会儿还是这一局
@@ -5499,7 +5834,8 @@ class AramAssistant:
             publish()
             logger.info("海克斯助手：这局的英雄攻略一直没取到（机器人没回应），侧栏和按住 Tab 这局没有内容可显示；三选一的标注不受影响")
 
-        threading.Thread(target=players, daemon=True, name="aram-players").start()
+        if not late:
+            threading.Thread(target=players, daemon=True, name="aram-players").start()
         if data["mayhem"] and info.get("champion_id") and self.enabled and self.option("aram_local_ocr"):
             threading.Thread(target=self._prepare_local, args=(info["champion_id"], game_id), daemon=True,
                              name="aram-table").start()
@@ -5507,6 +5843,8 @@ class AramAssistant:
             threading.Thread(target=guide, daemon=True, name="aram-guide").start()     # AI 最慢，最先出发
         if want_panel:
             threading.Thread(target=card, daemon=True, name="aram-card").start()
+        if late:
+            return
         loaded, answered, deadline = False, None, time.time() + 900
         silent_since, note = time.time(), {}
         game_log, log_said, loaded_at, checked = GameLog(lcu, game_id), False, 0.0, False
@@ -5579,11 +5917,12 @@ class AramAssistant:
             if not LOCAL_OCR.load():
                 logger.debug(f"海克斯助手：本机认字用不了（{LOCAL_OCR.error}），照旧交给机器人认")
                 return
-            if champion_id in self.tables or time.time() < self.table_off_until:
+            if time.time() < self.table_off_until:
                 return
+            # 每局都重新取一次：版本更新后梯队会变，机器人也靠这个请求数有多少局在用。取不到就接着用上次的
             resp = self.bot.get_aram_table(champion_id, game_id)
             if resp.get("ok") and resp.get("cards"):
-                if len(self.tables) > 8:
+                if champion_id not in self.tables and len(self.tables) > 8:
                     self.tables.pop(next(iter(self.tables)))
                 index = aram_table_index(resp, self.client_augment_names())
                 self.tables[champion_id] = index
@@ -5592,9 +5931,12 @@ class AramAssistant:
         except HttpError as e:
             if e.status == 404:                       # 机器人还是旧版本，没有这个接口
                 self.table_off_until = time.time() + 3600
-            logger.debug(f"海克斯助手：没取到整张海克斯表（机器人回 {e.status}），照旧交给机器人认")
+            logger.debug(f"海克斯助手：没取到整张海克斯表（机器人回 {e.status}），{self._table_fallback(champion_id)}")
         except Exception as e:
-            logger.debug(f"海克斯助手：没取到整张海克斯表（{e}），照旧交给机器人认")
+            logger.debug(f"海克斯助手：没取到整张海克斯表（{e}），{self._table_fallback(champion_id)}")
+
+    def _table_fallback(self, champion_id: int) -> str:
+        return "接着用上次取的那份" if champion_id in self.tables else "照旧交给机器人认"
 
     def local_index(self, champion_id=None) -> dict | None:
         """这局能不能在本机认：模型加载好了、这个英雄的表也取到了，就返回那张表；否则 None"""
@@ -7418,7 +7760,7 @@ class _MainWindow:
         self.jobs = set()                 # 这一套界面排着的定时器
         self.content = None               # 这一套界面最外面那个控件：拆的时候拆它
         self.win_h = 0                    # 这一套界面要的窗口高度（屏幕像素）
-        self.panel = None                 # 「微信交流群」的面板：开着的时候是那块盖在主界面上的框
+        self.panel = None                 # 「微信交流群」「换令牌」的面板：开着的时候是那块盖在主界面上的框
         if old is None:
             try:
                 import ctypes
@@ -7639,10 +7981,10 @@ class _MainWindow:
     # 点「关闭」或按 Esc：面板滑下去，露出主界面。面板开着时后面的主界面照常刷新，只是点不到
     PANEL_STEPS = (0.42, 0.7, 0.86, 0.95, 0.99, 1.0)
 
-    def open_group(self):
-        if self.panel is not None or not self.alive:
-            return
-        tk, root, look = self.tk, self.root, self._look()
+    def _new_panel(self, title):
+        """盖在主界面上的一块面板：上面一行标题和「关闭」，别的由调用的人往里放，放好了用 _show_panel 升上来。
+        返回 (面板, 按比例换算尺寸的 P, 取字体的 font, 做可点小字的 link)"""
+        tk, look = self.tk, self._look()
         u, bg = look["u"], look["bg"]
 
         def P(n):
@@ -7657,13 +7999,36 @@ class _MainWindow:
             lbl.bind("<Enter>", lambda e: lbl.config(fg=look["hover"]))
             lbl.bind("<Leave>", lambda e: lbl.config(fg=look["muted"]))
             return lbl
-        root.update_idletasks()
-        width, height = root.winfo_width(), root.winfo_height()
-        panel = self.panel = tk.Frame(root, bg=bg)
+        self.root.update_idletasks()
+        panel = self.panel = tk.Frame(self.root, bg=bg)
         head = tk.Frame(panel, bg=bg)
         head.pack(side="top", fill="x", padx=P(20), pady=(P(16), 0))
-        tk.Label(head, text="微信交流群", bg=bg, fg=look["title"], font=font(17, True)).pack(side="left")
-        link(head, "关闭", self.close_group).pack(side="right", pady=(P(4), 0))
+        tk.Label(head, text=title, bg=bg, fg=look["title"], font=font(17, True)).pack(side="left")
+        link(head, "关闭", self.close_panel).pack(side="right", pady=(P(4), 0))
+        return panel, P, font, link
+
+    def _show_panel(self, panel):
+        """面板从窗口底部升上来盖住主界面；Esc 关掉"""
+        height = self.root.winfo_height()
+        self.root.bind("<Escape>", lambda e: self.close_panel())
+        steps = self.PANEL_STEPS if self._animated() else (1.0,)
+
+        def rise(i):
+            if self.panel is not panel:
+                return
+            panel.place(x=0, y=int(round(height * (1 - steps[i]))), relwidth=1, relheight=1)
+            panel.lift()
+            if i + 1 < len(steps):
+                self._after(22, lambda: rise(i + 1))
+        rise(0)
+
+    def open_group(self):
+        if self.panel is not None or not self.alive:
+            return
+        tk, root, look = self.tk, self.root, self._look()
+        bg = look["bg"]
+        panel, P, font, link = self._new_panel("微信交流群")
+        width, height = root.winfo_width(), root.winfo_height()
         tk.Label(panel, text="用微信扫一扫进群：反馈问题、组队开黑", bg=bg, fg=look["muted"], font=font(12),
                  anchor="w").pack(side="top", fill="x", padx=P(20), pady=(P(4), 0))
         foot = tk.Frame(panel, bg=bg)
@@ -7686,19 +8051,9 @@ class _MainWindow:
         if qr.file is None or qr.error or time.time() - qr.at > GROUP_QR_STALE:
             qr.refresh()
         self._group_tick(panel)
-        root.bind("<Escape>", lambda e: self.close_group())
-        steps = self.PANEL_STEPS if self._animated() else (1.0,)
+        self._show_panel(panel)
 
-        def rise(i):
-            if self.panel is not panel:
-                return
-            panel.place(x=0, y=int(round(height * (1 - steps[i]))), relwidth=1, relheight=1)
-            panel.lift()
-            if i + 1 < len(steps):
-                self._after(22, lambda: rise(i + 1))
-        rise(0)
-
-    def close_group(self):
+    def close_panel(self):
         panel = self.panel
         if panel is None:
             return
@@ -7714,6 +8069,111 @@ class _MainWindow:
             else:
                 panel.destroy()
         sink(0)
+
+    # --- 换令牌 ---
+    # 账号红字（没绑定 / 令牌是别人的）右边的「换令牌」：一块面板从窗口底部升上来盖住主界面，动作和「微信交流群」一样，光标已经在输入框里。
+    # 从上到下：标题和「关闭」/ 去哪儿拿令牌 / 输入框（只显示圆点，不怕直播、截图露出来）和「粘贴」/「换上」按钮 / 一行回话。
+    # 点「换上」或按回车：按钮变成「正在问机器人…」，点不动；机器人认了 → 回话写「令牌换好了」，停 1.2 秒面板自己滑下去；
+    # 不认、或者连不上 → 回话用红字写原因，按钮恢复，填的内容留着，原来的令牌没动。面板中途关掉不影响后台那一下
+    TOKEN_DONE_MS = 1200
+
+    def open_token(self):
+        if self.panel is not None or not self.alive:
+            return
+        tk, look = self.tk, self._look()
+        bg = look["bg"]
+        panel, P, font, link = self._new_panel("换令牌")
+        wrap = self.root.winfo_width() - P(40)
+        tk.Label(panel, text="用你自己的 Discord 账号输入 /插件令牌，\n把机器人私下回给你的那一串粘贴到这里。",
+                 bg=bg, fg=look["text"], font=font(13), anchor="w", justify="left").pack(side="top", fill="x", padx=P(20), pady=(P(14), 0))
+        tk.Label(panel, text="令牌不能共用：用朋友的，你打的比赛报不上去。", bg=bg, fg=look["muted"], font=font(12),
+                 anchor="w", justify="left", wraplength=wrap).pack(side="top", fill="x", padx=P(20), pady=(P(6), 0))
+        row = tk.Frame(panel, bg=bg)
+        row.pack(side="top", fill="x", padx=P(20), pady=(P(18), 0))
+        edge = look["edge_w"]
+        box = tk.Frame(row, bg=look["box"], highlightthickness=edge, highlightbackground=look["muted"])
+        entry = tk.Entry(box, show="●", bg=look["box"], fg=look["text"], font=font(14), relief="flat", bd=0, highlightthickness=0,
+                         insertbackground=look["text"], selectbackground=look["title"], selectforeground=bg)
+        entry.pack(fill="x", expand=True, padx=P(10), pady=P(8))
+        entry.bind("<FocusIn>", lambda e: box.config(highlightbackground=look["edge"]))
+        entry.bind("<FocusOut>", lambda e: box.config(highlightbackground=look["muted"]))
+        box.bind("<Button-1>", lambda e: entry.focus_set())
+
+        def paste():
+            try:
+                text = self.root.clipboard_get().strip()
+            except Exception:                             # 剪贴板是空的，或者里面是图片
+                text = ""
+            if text:
+                entry.delete(0, "end")
+                entry.insert(0, text)
+            tell("" if text else "剪贴板里没有文字，先去 Discord 复制令牌", not text)
+            entry.focus_set()
+        link(row, "粘贴", paste).pack(side="right", padx=(P(12), 0))
+        box.pack(side="left", fill="x", expand=True)
+        btn = tk.Label(panel, text="换上", bg=look["btn"], fg=look["btn_fg"], font=font(15, True), pady=P(9), cursor="hand2",
+                       takefocus=1, highlightthickness=max(1, P(2)), highlightbackground=bg, highlightcolor=look["focus"])
+        btn.pack(side="top", fill="x", padx=P(20), pady=(P(14), 0))
+        note = tk.Label(panel, text="", bg=bg, fg=look["muted"], font=font(13), anchor="nw", justify="left")
+        note.pack(side="top", fill="x", padx=P(20), pady=(P(10), 0))
+        state = {"busy": False, "done": False, "answer": None}
+
+        def tell(text, bad=False):
+            # 在哪儿换行是写死的：Tk 的标签只会在空格处折行，一长串汉字折不了
+            note.config(text=re.sub(r"([，：。])(?=.)", r"\1\n", text, count=1) if len(text) > 22 else text,
+                        fg=look["bad"] if bad else look["text"])
+
+        def paint(hover=False):
+            busy = state["busy"]
+            if state["done"]:
+                return
+            btn.config(text="正在问机器人…" if busy else "换上", cursor="arrow" if busy else "hand2",
+                       bg=look["btn_off"] if busy else look["btn_hover"] if hover else look["btn"],
+                       fg=look["btn_off_fg"] if busy else look["btn_fg"])
+
+        def submit(e=None):
+            if state["busy"]:
+                return "break"
+            token = entry.get()
+            state.update(busy=True, answer=None)
+            tell("")
+            paint()
+
+            def work():                                   # 机器人最长要等 90 秒，不能卡着窗口
+                try:
+                    state["answer"] = self.companion.try_token(token)
+                except Exception as err:
+                    logger.warning(f"换令牌出错: {type(err).__name__}")
+                    state["answer"] = (False, "没换成，过一会儿再试")
+            threading.Thread(target=work, daemon=True, name="token").start()
+            self._after(100, wait)
+            return "break"
+
+        def wait():
+            if self.panel is not panel:
+                return
+            if state["answer"] is None:
+                self._after(100, wait)
+                return
+            ok, text = state["answer"]
+            tell(text, not ok)
+            if ok:
+                state["done"] = True
+                btn.config(text="换好了")
+                self._after(self.TOKEN_DONE_MS, lambda: self.close_panel() if self.panel is panel else None)
+            else:
+                state["busy"] = False
+                paint()
+                entry.focus_set()
+        btn.bind("<Button-1>", submit)
+        btn.bind("<Enter>", lambda e: paint(True))
+        btn.bind("<Leave>", lambda e: paint())
+        for key in ("<Return>", "<KP_Enter>"):
+            entry.bind(key, submit)
+            btn.bind(key, submit)
+        btn.bind("<space>", submit)
+        self._show_panel(panel)
+        entry.focus_set()
 
     def _group_again(self):
         GROUP_QR.refresh()
@@ -7934,6 +8394,7 @@ class CompanionWindow(_MainWindow):
         self.state_txt = txt(42, 154, "已连上机器人", 13, UI["muted"])
         self.count_txt = txt(380, 154, "", 13, UI["muted"], "e")
         self.issue_txt = txt(20, 175, "", 12, UI["bad"], state="hidden")
+        self.token_txt = txt(380, 175, "换令牌", 13, UI["hi"], "e", state="hidden")      # 红字右边：点了粘贴自己的令牌
 
         # 设置框：每行左边是名字，右边是开关
         self.card = img(f"card{self.rows}", 20, UI_CARD_Y, "m1")
@@ -8057,6 +8518,8 @@ class CompanionWindow(_MainWindow):
             if self.aram_open:
                 out += [("opt:" + key, 30, y3 + UI_ROW + UI_OPT * i, 370, y3 + UI_ROW + UI_OPT * (i + 1))
                         for i, (key, _) in enumerate(ARAM_OPTIONS)]
+        if self.issue_shown:
+            out.insert(0, ("token", 330, 165, 390, 187))
         out.append(("btn", 20, self.y_btn + o2 + 20, 380, self.y_btn + o2 + UI_BTN_H))
         yf = self.y_foot + o3
         out.append(("egg", 14, yf + 2, 84, yf + 30))
@@ -8085,6 +8548,7 @@ class CompanionWindow(_MainWindow):
             on = name == "more"
             cv.itemconfigure(self.more_txt, fill=UI["ink"] if on else UI["muted"])
             cv.itemconfigure(self.chev, image=self.img[("chev_d" if self.aram_open else "chev_r") + ("_h" if on else "")])
+        cv.itemconfigure(self.token_txt, fill=UI["ink"] if name == "token" else UI["hi"])
         cv.itemconfigure(self.egg_txt, fill=UI["ink"] if name == "egg" else UI["muted"])
         cv.itemconfigure(self.group_txt, fill=UI["ink"] if name == "group" else UI["muted"])
         cv.itemconfigure(self.skin_txt, fill=UI["ink"] if name == "skin" else UI["muted"])
@@ -8132,7 +8596,7 @@ class CompanionWindow(_MainWindow):
             self.toggle_aram_option(name[4:])
         else:
             {"zh": self.toggle_zh, "acc": self.toggle_accept, "hx": self.toggle_aram, "more": self.toggle_aram_menu,
-             "egg": self.open_egg, "group": self.open_group, "skin": self.switch_skin, "logbtn": self.toggle_console}[name]()
+             "egg": self.open_egg, "group": self.open_group, "token": self.open_token, "skin": self.switch_skin, "logbtn": self.toggle_console}[name]()
 
     # --- 吉祥物和气泡 ---
     def _egg_say(self, msg, seconds, bad=False):
@@ -8145,9 +8609,11 @@ class CompanionWindow(_MainWindow):
         self._say(msg, seconds)
 
     def _look(self):
-        """「微信交流群」面板在这套皮肤里的颜色和大小：奶油底、棕色字，图外面一圈棕色的边"""
-        return {"bg": UI["bg"], "title": UI["ink"], "muted": UI["muted"], "hover": UI["ink"], "bad": UI["bad"],
-                "box": "#FFFFFF", "edge": UI["ink"], "edge_w": max(1, int(round(2 * self.s))), "u": self.s}
+        """「微信交流群」「换令牌」面板在这套皮肤里的颜色和大小：奶油底、棕色字，图外面一圈棕色的边"""
+        return {"bg": UI["bg"], "title": UI["ink"], "text": UI["ink"], "muted": UI["muted"], "hover": UI["ink"], "bad": UI["bad"],
+                "box": "#FFFFFF", "edge": UI["ink"], "edge_w": max(1, int(round(2 * self.s))), "u": self.s,
+                "btn": UI["ink"], "btn_fg": UI["bg"], "btn_hover": _mix(UI["ink"], UI["muted"], 0.4), "focus": UI["hi"],
+                "btn_off": UI["line"], "btn_off_fg": UI["muted"]}
 
     def _say(self, msg, seconds):
         """让吉祥物的气泡说一句临时的话；到点后换回平时那句"""
@@ -8392,11 +8858,13 @@ class CompanionWindow(_MainWindow):
         if not self.wake_at:                    # 正显示着「已经开着了」的那几秒先不动这一行
             self._show_status()
         if issue:
-            cv.itemconfigure(self.issue_txt, text=self._clip(f"⚠ {issue}，怎么办看下面的值班记录", 12, 360), state="normal")
+            cv.itemconfigure(self.issue_txt, text=self._clip(f"⚠ {issue}（见值班记录）", 12, 306), state="normal")
+            cv.itemconfigure(self.token_txt, state="normal")
         if bool(issue) != self.issue_shown:     # 红字出现 / 消失：设置框和它下面的整体让出（收回）一行的位置
             self.issue_shown = bool(issue)
             if not issue:
                 cv.itemconfigure(self.issue_txt, state="hidden")
+                cv.itemconfigure(self.token_txt, state="hidden")
             self.d["m1"] = 20 if issue else 0
             self._slide()
         day, n = UI_STATE["uploads"]
@@ -8499,7 +8967,14 @@ class ClassicWindow(_MainWindow):
         self.count_lbl = tk.Label(st, text="", bg=HEX["bg"], fg=HEX["muted"], font=(UI_FONT, 9))
         self.count_lbl.pack(side="right")
         # 当前登录的号有问题（没绑定 / 令牌是别人的）时才出现的一行红字，详细说明在下面的日志里
-        self.issue_lbl = tk.Label(body, text="", bg=HEX["bg"], fg=HEX["bad"], font=(UI_FONT, 9), anchor="w")
+        self.issue_row = tk.Frame(body, bg=HEX["bg"])
+        self.issue_lbl = tk.Label(self.issue_row, text="", bg=HEX["bg"], fg=HEX["bad"], font=(UI_FONT, 9), anchor="w")
+        self.issue_lbl.pack(side="left")
+        self.token_btn = tk.Label(self.issue_row, text="换令牌", bg=HEX["bg"], fg=HEX["gold"], font=(UI_FONT, 9), cursor="hand2")
+        self.token_btn.pack(side="right")
+        self.token_btn.bind("<Button-1>", lambda e: self.open_token())
+        self.token_btn.bind("<Enter>", lambda e: self.token_btn.config(fg=HEX["gold_hi"]))
+        self.token_btn.bind("<Leave>", lambda e: self.token_btn.config(fg=HEX["gold"]))
         self.issue_after = st
         self.issue_shown = False
 
@@ -8652,9 +9127,11 @@ class ClassicWindow(_MainWindow):
         self.hint_override = (msg.replace("\n", "，"), time.time() + seconds)      # 这套皮肤里写在「简中汉化」下面那一行
 
     def _look(self):
-        """「微信交流群」面板在这套皮肤里的颜色和大小：深蓝底、金色标题，图外面一圈细金边"""
-        return {"bg": HEX["bg"], "title": HEX["gold"], "muted": HEX["muted"], "hover": HEX["gold"], "bad": HEX["bad"],
-                "box": HEX["btn"], "edge": HEX["gold"], "edge_w": 1, "u": self.px}
+        """「微信交流群」「换令牌」面板在这套皮肤里的颜色和大小：深蓝底、金色标题，图外面一圈细金边"""
+        return {"bg": HEX["bg"], "title": HEX["gold"], "text": HEX["text"], "muted": HEX["muted"], "hover": HEX["gold"], "bad": HEX["bad"],
+                "box": HEX["btn"], "edge": HEX["gold"], "edge_w": 1, "u": self.px,
+                "btn": HEX["gold"], "btn_fg": HEX["bg"], "btn_hover": HEX["gold_hi"], "focus": HEX["gold_hi"],
+                "btn_off": HEX["btn_down"], "btn_off_fg": HEX["muted"]}
 
     def _refresh_egg(self):
         msg, until, bad = self.egg_note
@@ -8826,12 +9303,12 @@ class ClassicWindow(_MainWindow):
         if not self.wake_at:                    # 正显示着「已经开着了」的那几秒先不动这一行
             self._show_status()
         if issue:
-            self.issue_lbl.config(text=f"⚠ {issue}，怎么办看下面的日志")
+            self.issue_lbl.config(text=f"⚠ {issue}（见下面的日志）")
             if not self.issue_shown:
-                self.issue_lbl.pack(fill="x", after=self.issue_after, pady=(self._p(2), 0))
+                self.issue_row.pack(fill="x", after=self.issue_after, pady=(self._p(2), 0))
                 self.issue_shown = True
         elif self.issue_shown:
-            self.issue_lbl.pack_forget()
+            self.issue_row.pack_forget()
             self.issue_shown = False
         day, n = UI_STATE["uploads"]
         self.count_lbl.config(text=f"今天播报 {n if day == time.strftime('%Y-%m-%d') else 0} 局")
