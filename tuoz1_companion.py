@@ -8091,7 +8091,7 @@ class _MainWindow:
         row = tk.Frame(panel, bg=bg)
         row.pack(side="top", fill="x", padx=P(20), pady=(P(18), 0))
         edge = look["edge_w"]
-        box = tk.Frame(row, bg=look["box"], highlightthickness=edge, highlightbackground=look["muted"])
+        box = tk.Frame(row, bg=look["box"], highlightthickness=edge, highlightbackground=look["muted"], highlightcolor=look["edge"])
         entry = tk.Entry(box, show="●", bg=look["box"], fg=look["text"], font=font(14), relief="flat", bd=0, highlightthickness=0,
                          insertbackground=look["text"], selectbackground=look["title"], selectforeground=bg)
         entry.pack(fill="x", expand=True, padx=P(10), pady=P(8))
